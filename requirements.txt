@@ -1,0 +1,12 @@
+PyQt6>=6.6
+psutil>=5.9
+comtypes>=1.2
+pycaw>=20240226
+pywin32>=306
+winrt-runtime>=2.0
+winrt-Windows.Media.Control>=2.0
+winrt-Windows.Foundation>=2.0
+winrt-Windows.Foundation.Collections>=2.0
+winrt-Windows.Storage.Streams>=2.0
+pypresence>=4.3
+pyinstaller>=6.3
