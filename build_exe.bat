@@ -24,7 +24,7 @@ if errorlevel 1 goto :failure
 
 echo.
 echo [2/3] Installing dependencies...
-%PYTHON% -m pip install --upgrade "PyQt6>=6.6" "psutil>=5.9" "comtypes>=1.2" "pycaw>=20240226" "pywin32>=306" "winrt-runtime>=2.0" "winrt-Windows.Media.Control>=2.0" "winrt-Windows.Foundation>=2.0" "winrt-Windows.Foundation.Collections>=2.0" "winrt-Windows.Storage.Streams>=2.0" "pypresence>=4.3" "pyinstaller>=6.3"
+%PYTHON% -m pip install --upgrade "PyQt6>=6.6" "psutil>=5.9" "comtypes>=1.2" "pycaw>=20240226" "pywin32>=306" "winrt-runtime>=2.0" "winrt-Windows.Media.Control>=2.0" "winrt-Windows.Foundation>=2.0" "winrt-Windows.Foundation.Collections>=2.0" "winrt-Windows.Storage.Streams>=2.0" "pypresence>=4.3" "numpy>=1.26" "soundcard>=0.4.3" "pyinstaller>=6.3"
 if errorlevel 1 goto :failure
 
 echo.

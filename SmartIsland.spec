@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Единая сборка DOROGOY ISLAND для PyInstaller."""
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 hiddenimports = [
     "win32timezone",
@@ -28,6 +28,11 @@ hiddenimports = [
     "pypresence",
     "pypresence.presence",
     "pypresence.baseclient",
+    "soundcard",
+    "soundcard.mediafoundation",
+    "numpy",
+    "numpy.fft",
+    "cffi",
 ]
 hiddenimports += collect_submodules("pycaw")
 
@@ -35,7 +40,8 @@ a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[("assets/smart_island.ico", ".")],
+    datas=[("assets/smart_island.ico", ".")]
+    + collect_data_files("soundcard"),
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

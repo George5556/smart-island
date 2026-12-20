@@ -2,7 +2,7 @@
 ; Сборка: build_installer.bat или ISCC.exe installer\DOROGOY-ISLAND.iss
 
 #define MyAppName "DOROGOY ISLAND"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "George5556"
 #define MyAppExeName "SmartIsland.exe"
 #define MyAppId "{{4DDF8BC3-A89F-49AF-949B-E32F5579D3EC}"
@@ -36,7 +36,7 @@ CloseApplications=yes
 RestartApplications=no
 LicenseFile=..\LICENSE
 InfoAfterFile=README.txt
-VersionInfoVersion=2.0.0.0
+VersionInfoVersion=2.1.0.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} installer
 VersionInfoProductName={#MyAppName}

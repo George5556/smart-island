@@ -556,11 +556,20 @@ class IslandWindow(QWidget):
         self.setWindowTitle("DOROGOY ISLAND")
         self.setFixedSize(WIN_WIDTH, WIN_HEIGHT)
 
-        stored_reduced_motion = load_state().get("reduced_motion")
+        stored_state = load_state()
+        stored_reduced_motion = stored_state.get("reduced_motion")
         if isinstance(stored_reduced_motion, bool):
             self._reduced_motion = stored_reduced_motion
         else:
             self._reduced_motion = detect_reduced_motion()
+        stored_audio_reactive = stored_state.get("audio_reactive")
+        self._audio_reactive_enabled = (
+            stored_audio_reactive
+            if isinstance(stored_audio_reactive, bool)
+            else True
+        )
+        self._audio_monitor_available = False
+        self._audio_levels: Optional[tuple[float, float, float, float]] = None
 
         self._capsule_width = float(IDLE_WIDTH)
         self._capsule_height = float(IDLE_HEIGHT)
@@ -719,6 +728,66 @@ class IslandWindow(QWidget):
         LOGGER.info(
             "Уменьшенное движение: %s", "включено" if enabled else "выключено"
         )
+
+    @property
+    def audio_reactive_enabled(self) -> bool:
+        return self._audio_reactive_enabled
+
+    @property
+    def audio_monitor_available(self) -> bool:
+        return self._audio_monitor_available
+
+    def set_audio_reactive_enabled(self, enabled: bool, persist: bool = True) -> None:
+        """Включает или выключает реакцию полосок эквалайзера на звук."""
+        enabled = bool(enabled)
+        if persist:
+            update_state(audio_reactive=enabled)
+        if self._audio_reactive_enabled == enabled:
+            return
+        self._audio_reactive_enabled = enabled
+        if not enabled:
+            self._audio_levels = None
+        self.update()
+        self._wake_ticker()
+        LOGGER.info(
+            "Реакция эквалайзера на музыку: %s",
+            "включена" if enabled else "выключена",
+        )
+
+    def set_audio_reactive_available(self, available: bool) -> None:
+        self._audio_monitor_available = bool(available)
+        if not available:
+            self._audio_levels = None
+            if self._mode is IslandMode.IDLE:
+                self.update()
+
+    def apply_audio_levels(self, levels) -> None:
+        """Принимает 4 уровня 0..1 от фонового анализатора звука."""
+        if levels is None:
+            self._audio_levels = None
+            if (
+                self._audio_reactive_enabled
+                and not self._reduced_motion
+                and self._mode is IslandMode.IDLE
+            ):
+                self.update()
+            return
+        try:
+            clean = tuple(
+                max(0.0, min(1.0, float(value))) for value in levels
+            )
+        except (TypeError, ValueError):
+            return
+        if len(clean) != 4:
+            return
+        self._audio_levels = clean  # type: ignore[assignment]
+        if (
+            self._audio_reactive_enabled
+            and not self._reduced_motion
+            and self._media.is_playing
+        ):
+            if self._mode is IslandMode.IDLE:
+                self._wake_ticker()
 
     def _set_capsule_size(self, width: float, height: float) -> None:
         width = max(1.0, float(width))
@@ -2109,17 +2178,34 @@ class IslandWindow(QWidget):
         else:
             self._paint_status_dot(painter, width - 21.0, height / 2.0)
 
+    def _equalizer_levels(self) -> Optional[tuple[float, float, float, float]]:
+        """Готовые уровни полосок или None для процедурной синусоиды."""
+        if self._reduced_motion:
+            return (0.30, 0.62, 0.46, 0.22)
+        if (
+            self._audio_reactive_enabled
+            and self._audio_levels is not None
+            and len(self._audio_levels) == 4
+        ):
+            return tuple(float(value) for value in self._audio_levels)  # type: ignore[return-value]
+        return None
+
     def _paint_equalizer(self, painter: QPainter, center_x: float, center_y: float) -> None:
         bar_width = 2.6
         gap = 3.1
         bar_count = 4
         total_width = bar_count * bar_width + (bar_count - 1) * gap
         start_x = center_x - total_width / 2.0
+        levels = self._equalizer_levels()
         for index in range(bar_count):
-            wave_one = math.sin(self._visual_phase * 5.5 + index * 1.15)
-            wave_two = math.sin(self._visual_phase * 8.3 + index * 0.7 + 1.4)
-            normalized = 0.35 + 0.35 * wave_one + 0.20 * wave_two
-            bar_height = 4.0 + max(0.0, min(1.0, normalized)) * 10.0
+            if levels is not None:
+                normalized = levels[index]
+            else:
+                wave_one = math.sin(self._visual_phase * 5.5 + index * 1.15)
+                wave_two = math.sin(self._visual_phase * 8.3 + index * 0.7 + 1.4)
+                normalized = 0.35 + 0.35 * wave_one + 0.20 * wave_two
+            normalized = max(0.0, min(1.0, normalized))
+            bar_height = 4.0 + normalized * 10.5
             bar_rectangle = QRectF(
                 start_x + index * (bar_width + gap),
                 center_y - bar_height / 2.0,

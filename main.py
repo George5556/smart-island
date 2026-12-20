@@ -34,6 +34,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from app_state import load_state
+from audio_reactive import AudioReactiveMonitor
 from discord_presence import DiscordPresenceController
 from island_widget import (
     ACCENT_BLUE_COLOR,
@@ -355,6 +356,7 @@ class SystemTrayController(QObject):
     quit_requested = pyqtSignal()
     discord_presence_toggled = pyqtSignal(bool)
     reduced_motion_toggled = pyqtSignal(bool)
+    audio_reactive_toggled = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -367,6 +369,7 @@ class SystemTrayController(QObject):
         self._autostart_manager = autostart_manager
         self._paused = False
         self._reduced_motion = False
+        self._audio_reactive = True
         self._icon = create_island_icon()
 
         self._tray_icon = QSystemTrayIcon(self._icon, application)
@@ -378,6 +381,8 @@ class SystemTrayController(QObject):
         self._autostart_action.setCheckable(True)
         self._reduced_motion_action = QAction("Уменьшить движение", self._menu)
         self._reduced_motion_action.setCheckable(True)
+        self._audio_reactive_action = QAction("Эквалайзер под музыку", self._menu)
+        self._audio_reactive_action.setCheckable(True)
         self._hotkey_action = QAction(
             f"Горячая клавиша: {HOTKEY_DESCRIPTION}", self._menu
         )
@@ -394,6 +399,7 @@ class SystemTrayController(QObject):
         self._menu.addAction(self._toggle_action)
         self._menu.addAction(self._autostart_action)
         self._menu.addAction(self._reduced_motion_action)
+        self._menu.addAction(self._audio_reactive_action)
         self._menu.addAction(self._hotkey_action)
         self._menu.addAction(self._discord_action)
         self._menu.addAction(self._discord_status_action)
@@ -406,6 +412,7 @@ class SystemTrayController(QObject):
         self._quit_action.triggered.connect(self.quit_requested)
         self._autostart_action.triggered.connect(self._on_autostart_toggled)
         self._reduced_motion_action.toggled.connect(self.reduced_motion_toggled)
+        self._audio_reactive_action.toggled.connect(self.audio_reactive_toggled)
         self._discord_action.toggled.connect(self.discord_presence_toggled)
         self._menu.aboutToShow.connect(self._refresh_menu_state)
         self._tray_icon.activated.connect(self._on_tray_activated)
@@ -443,6 +450,12 @@ class SystemTrayController(QObject):
         self._reduced_motion_action.setChecked(self._reduced_motion)
         self._reduced_motion_action.blockSignals(False)
 
+    def set_audio_reactive(self, is_enabled: bool) -> None:
+        self._audio_reactive = bool(is_enabled)
+        self._audio_reactive_action.blockSignals(True)
+        self._audio_reactive_action.setChecked(self._audio_reactive)
+        self._audio_reactive_action.blockSignals(False)
+
     def set_discord_enabled(self, is_enabled: bool) -> None:
         self._discord_action.blockSignals(True)
         self._discord_action.setChecked(is_enabled)
@@ -472,6 +485,9 @@ class SystemTrayController(QObject):
         self._reduced_motion_action.blockSignals(True)
         self._reduced_motion_action.setChecked(self._reduced_motion)
         self._reduced_motion_action.blockSignals(False)
+        self._audio_reactive_action.blockSignals(True)
+        self._audio_reactive_action.setChecked(self._audio_reactive)
+        self._audio_reactive_action.blockSignals(False)
         self._toggle_action.setText(
             "Показать остров" if self._paused else "Пауза / Скрыть остров"
         )
@@ -509,9 +525,13 @@ class SmartIslandController(QObject):
         )
         self._monitor_hub = MonitorHub(self)
         self._discord_presence = DiscordPresenceController(self)
+        self._audio_monitor = AudioReactiveMonitor(self)
         self._connect_signals()
         self._sync_discord_state()
         self._tray_controller.set_reduced_motion(self._island_window.reduced_motion)
+        self._tray_controller.set_audio_reactive(
+            self._island_window.audio_reactive_enabled
+        )
 
     @property
     def island_window(self) -> IslandWindow:
@@ -526,6 +546,8 @@ class SmartIslandController(QObject):
         self._tray_controller.show()
         self._monitor_hub.start_all()
         self._discord_presence.start()
+        if self._island_window.audio_reactive_enabled:
+            self._audio_monitor.start()
         self._island_window.present()
         self._register_global_hotkey()
         self._tray_controller.set_island_paused(False)
@@ -565,8 +587,16 @@ class SmartIslandController(QObject):
             self.set_discord_presence_enabled
         )
         tray.reduced_motion_toggled.connect(self._handle_reduced_motion_toggled)
+        tray.audio_reactive_toggled.connect(self._handle_audio_reactive_toggled)
         self._discord_presence.status_changed.connect(
             self._handle_discord_status
+        )
+
+        self._audio_monitor.levels_changed.connect(
+            island.apply_audio_levels
+        )
+        self._audio_monitor.availability_changed.connect(
+            island.set_audio_reactive_available
         )
 
         self._application.aboutToQuit.connect(self.shutdown)
@@ -598,6 +628,18 @@ class SmartIslandController(QObject):
         self._tray_controller.set_reduced_motion(
             self._island_window.reduced_motion
         )
+
+    def _handle_audio_reactive_toggled(self, enabled: bool) -> None:
+        self._island_window.set_audio_reactive_enabled(bool(enabled), persist=True)
+        enabled = self._island_window.audio_reactive_enabled
+        self._tray_controller.set_audio_reactive(enabled)
+        if enabled:
+            if not self._audio_monitor.isRunning():
+                self._audio_monitor.start()
+        else:
+            self._audio_monitor.stop()
+            self._island_window.apply_audio_levels(None)
+            self._island_window.set_audio_reactive_available(False)
 
     def _register_global_hotkey(self) -> None:
         if self._hotkey_registered:
@@ -703,6 +745,7 @@ class SmartIslandController(QObject):
         LOGGER.info("Завершение работы Smart Island")
         self._unregister_global_hotkey()
         self._discord_presence.stop()
+        self._audio_monitor.stop()
         self._tray_controller.hide()
         self._monitor_hub.stop_all()
         self._island_window.close()

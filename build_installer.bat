@@ -40,10 +40,10 @@ if errorlevel 1 goto :failure
 
 echo.
 echo ============================================================
-echo  Done! File: %CD%\dist\installer\DOROGOY-ISLAND-Setup-2.0.0.exe
+echo  Done! File: %CD%\dist\installer\DOROGOY-ISLAND-Setup-2.1.0.exe
 echo ============================================================
-if exist "dist\installer\DOROGOY-ISLAND-Setup-2.0.0.exe" (
-    for %%F in ("dist\installer\DOROGOY-ISLAND-Setup-2.0.0.exe") do echo   %%~zF bytes
+if exist "dist\installer\DOROGOY-ISLAND-Setup-2.1.0.exe" (
+    for %%F in ("dist\installer\DOROGOY-ISLAND-Setup-2.1.0.exe") do echo   %%~zF bytes
 )
 echo.
 exit /b 0

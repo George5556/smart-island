@@ -12,6 +12,9 @@ DOROGOY ISLAND использует следующие сторонние ком
 | [pycaw](https://github.com/AndreMiras/pycaw) | Управление системной громкостью | MIT |
 | [pywin32](https://github.com/mhammond/pywin32) | Win32 API | PSF-2.0 |
 | [Windows Runtime / winrt](https://github.com/Media-Foundation/winrt) | Windows Media Control | MIT |
+| [NumPy](https://numpy.org/) | Быстрый спектральный анализ звука (FFT) | BSD-3-Clause (и совместимые лицензии компонентов) |
+| [SoundCard](https://github.com/bastibe/SoundCard) | Захват системного звука через WASAPI loopback | BSD-3-Clause |
+| [cffi](https://cffi.readthedocs.io/) | Привязки к системным библиотекам для SoundCard | MIT-0 |
 | [PyInstaller](https://pyinstaller.org/) | Сборка автономного exe | GPL-2.0-or-later с исключением для сборки приложений |
 
 ## PyQt6 и GPL
