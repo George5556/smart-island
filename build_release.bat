@@ -4,7 +4,7 @@ cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
-set "APP_VERSION=1.0.0"
+set "APP_VERSION=2.0.0"
 set "PORTABLE_ZIP=dist\SmartIsland-%APP_VERSION%-portable.zip"
 set "INSTALLER=dist\installer\DOROGOY-ISLAND-Setup-%APP_VERSION%.exe"
 set "CHECKSUMS=dist\SHA256SUMS.txt"

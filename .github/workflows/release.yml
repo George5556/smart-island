@@ -59,15 +59,15 @@ jobs:
         run: |
           Compress-Archive `
             -Path "dist\SmartIsland.exe", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" `
-            -DestinationPath "dist\SmartIsland-1.0.0-portable.zip" `
+            -DestinationPath "dist\SmartIsland-2.0.0-portable.zip" `
             -Force
 
       - name: Generate checksums
         shell: pwsh
         run: |
           $files = @(
-            "dist\installer\DOROGOY-ISLAND-Setup-1.0.0.exe",
-            "dist\SmartIsland-1.0.0-portable.zip"
+            "dist\installer\DOROGOY-ISLAND-Setup-2.0.0.exe",
+            "dist\SmartIsland-2.0.0-portable.zip"
           )
           $lines = foreach ($file in $files) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLower()
@@ -81,8 +81,8 @@ jobs:
           name: DOROGOY-ISLAND-windows
           path: |
             dist\SmartIsland.exe
-            dist\SmartIsland-1.0.0-portable.zip
-            dist\installer\DOROGOY-ISLAND-Setup-1.0.0.exe
+            dist\SmartIsland-2.0.0-portable.zip
+            dist\installer\DOROGOY-ISLAND-Setup-2.0.0.exe
             dist\SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -90,7 +90,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/installer/DOROGOY-ISLAND-Setup-1.0.0.exe
-            dist/SmartIsland-1.0.0-portable.zip
+            dist/installer/DOROGOY-ISLAND-Setup-2.0.0.exe
+            dist/SmartIsland-2.0.0-portable.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true

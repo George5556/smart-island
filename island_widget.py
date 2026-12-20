@@ -11,25 +11,22 @@ import time
 from collections import deque
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from PyQt6.QtCore import (
-    QEasingCurve,
     QObject,
-    QParallelAnimationGroup,
     QPoint,
     QPointF,
-    QPropertyAnimation,
     QRect,
     QRectF,
     QSize,
     Qt,
     QTimer,
     QUrl,
-    pyqtProperty,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
+    QBrush,
     QColor,
     QCursor,
     QDrag,
@@ -63,10 +60,16 @@ EXPANDED_WIDTH = 380
 EXPANDED_HEIGHT = 115
 TOAST_WIDTH = 280
 TOAST_HEIGHT = 46
-TOP_MARGIN = 8
+# Окно постоянного размера: капсула растёт внутри него, SetWindowPos не
+# вызывается на каждом кадре анимации.
+WIN_WIDTH = 440
+WIN_HEIGHT = 160
+ISLAND_TOP = 12
 
+BACKGROUND_TOP_COLOR = QColor("#101014")
+BACKGROUND_BOTTOM_COLOR = QColor("#0B0B0E")
 BACKGROUND_COLOR = QColor("#0C0C0E")
-BORDER_COLOR = QColor("#222226")
+BORDER_COLOR = QColor("#222228")
 SURFACE_COLOR = QColor("#141418")
 SURFACE_HOVER_COLOR = QColor("#1D1D23")
 PRIMARY_TEXT_COLOR = QColor("#F5F5F7")
@@ -81,12 +84,33 @@ ACCENT_RED_COLOR = QColor("#F87171")
 
 VOLUME_TOAST_DURATION_MS = 2000
 USB_TOAST_DURATION_MS = 2500
-EXPAND_DURATION_MS = 430
+EXPAND_DURATION_MS = 560
 COLLAPSE_DURATION_MS = 300
-TOAST_OPEN_DURATION_MS = 360
-TOAST_CLOSE_DURATION_MS = 260
+TOAST_OPEN_DURATION_MS = 470
 SLIDE_DURATION_MS = 380
-REFRESH_INTERVAL_MS = 16
+ACTIVE_TICK_MS = 16
+IDLE_TICK_MS = 33
+WAVE_DURATION_SECONDS = 0.56
+WAVE_TOAST_DURATION_SECONDS = 0.47
+SLIDE_DURATION_SECONDS = SLIDE_DURATION_MS / 1000.0
+REDUCED_EXPAND_SECONDS = 0.15
+REDUCED_COLLAPSE_SECONDS = 0.11
+REDUCED_SLIDE_SECONDS = 0.14
+
+# Пружина капсулы: (жёсткость, относительное демпфирование).
+SPRING_EXPAND = (560.0, 0.84)
+SPRING_COLLAPSE = (760.0, 1.0)
+
+# Волна появления (вариант «Фронт волны»).
+WAVE_RING_ALPHA = 0.26
+WAVE_RING_GROW = 17.0
+WAVE_HALO_ALPHA = 0.22
+WAVE_CREST_ALPHA = 0.16
+WAVE_RIM_ALPHA = 0.72
+WAVE_SLIDE_PX = 13.0
+WAVE_REVEAL_BAND = 86.0
+WAVE_TARGET_MARGIN = 64.0
+
 GLOBAL_HOTKEY_ID = 0x5349
 HOTKEY_DESCRIPTION = "Ctrl+Alt+Space"
 HISTORY_POINTS = 44
@@ -113,13 +137,71 @@ def _lerp(start: float, end: float, progress: float) -> float:
     return start + (end - start) * progress
 
 
+_FONT_CACHE: dict[tuple[int, int], QFont] = {}
+_FONT_METRICS_CACHE: dict[tuple[int, int], QFontMetricsF] = {}
+
+
 def _make_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-    font = QFont()
-    font.setFamilies(["Segoe UI Variable Display", "Segoe UI", "Arial"])
-    font.setPixelSize(pixel_size)
-    font.setWeight(weight)
-    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-    return font
+    """Возвращает копию шрифта из кэша: QFont неявно разделяет данные."""
+    key = (int(pixel_size), int(weight.value))
+    template = _FONT_CACHE.get(key)
+    if template is None:
+        template = QFont()
+        template.setFamilies(["Segoe UI Variable Display", "Segoe UI", "Arial"])
+        template.setPixelSize(pixel_size)
+        template.setWeight(weight)
+        template.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        _FONT_CACHE[key] = template
+    return QFont(template)
+
+
+def _make_metrics(
+    pixel_size: int,
+    weight: QFont.Weight = QFont.Weight.Normal,
+    letter_spacing: float = 0.0,
+) -> QFontMetricsF:
+    """Кэширует метрики шрифта: не создаём QFontMetricsF в каждом кадре."""
+    key = (
+        int(pixel_size),
+        int(weight.value),
+        int(round(letter_spacing * 100.0)),
+    )
+    metrics = _FONT_METRICS_CACHE.get(key)
+    if metrics is None:
+        font = _make_font(pixel_size, weight)
+        if letter_spacing:
+            font.setLetterSpacing(
+                QFont.SpacingType.AbsoluteSpacing, letter_spacing
+            )
+        metrics = QFontMetricsF(font)
+        _FONT_METRICS_CACHE[key] = metrics
+    return metrics
+
+
+def _ease_out_cubic(progress: float) -> float:
+    clamped = max(0.0, min(1.0, progress))
+    return 1.0 - (1.0 - clamped) ** 3
+
+
+def _ease_in_out_cubic(progress: float) -> float:
+    clamped = max(0.0, min(1.0, progress))
+    if clamped < 0.5:
+        return 4.0 * clamped * clamped * clamped
+    return 1.0 - ((-2.0 * clamped + 2.0) ** 3) / 2.0
+
+
+def detect_reduced_motion() -> bool:
+    """Системная настройка Windows «Эффекты анимации» выключена."""
+    try:
+        enabled = ctypes.c_int(1)
+        spi_get_client_area_animation = 0x1042
+        if ctypes.windll.user32.SystemParametersInfoW(
+            spi_get_client_area_animation, 0, ctypes.byref(enabled), 0
+        ):
+            return not bool(enabled.value)
+    except Exception:
+        LOGGER.debug("Не удалось прочитать настройку анимаций Windows", exc_info=True)
+    return False
 
 
 def _format_binary_size(byte_count: int) -> str:
@@ -167,8 +249,18 @@ def _format_time(seconds: float) -> str:
     return f"{minutes}:{remaining_seconds:02d}"
 
 
+class WaveFrame(NamedTuple):
+    """Срез волны появления для текущего кадра."""
+
+    t: float
+    radius: float
+    envelope: float
+    target_width: float
+    kind: str
+
+
 class IslandAnimationManager(QObject):
-    """Единая точка управления пружинными и плавными анимациями острова."""
+    """Пружины капсулы, волна появления и слайд — один шаг за кадр."""
 
     size_animation_finished = pyqtSignal()
     slide_animation_finished = pyqtSignal()
@@ -176,27 +268,47 @@ class IslandAnimationManager(QObject):
     def __init__(self, window: "IslandWindow") -> None:
         super().__init__(window)
         self._window = window
+        self._width = float(window.capsuleWidth)
+        self._height = float(window.capsuleHeight)
+        self._target_width = self._width
+        self._target_height = self._height
+        self._velocity_width = 0.0
+        self._velocity_height = 0.0
+        self._phase = "expand"
+        self._tween: Optional[dict] = None
+        self._wave: Optional[dict] = None
+        self._size_animating = False
 
-        self._size_group = QParallelAnimationGroup(self)
-        self._width_animation = QPropertyAnimation(window, b"capsuleWidth", self)
-        self._height_animation = QPropertyAnimation(window, b"capsuleHeight", self)
-        self._size_group.addAnimation(self._width_animation)
-        self._size_group.addAnimation(self._height_animation)
-        self._size_group.finished.connect(self.size_animation_finished)
-        self._target_size = (window.capsuleWidth, window.capsuleHeight)
+        self._slide_offset = float(window.windowTopOffset)
+        self._slide_target = self._slide_offset
+        self._slide_from = self._slide_offset
+        self._slide_start = 0.0
+        self._slide_duration = SLIDE_DURATION_SECONDS
+        self._slide_active = False
 
-        self._slide_animation = QPropertyAnimation(window, b"windowTopOffset", self)
-        self._slide_animation.setDuration(SLIDE_DURATION_MS)
-        self._slide_animation.setEasingCurve(QEasingCurve(QEasingCurve.Type.InOutCubic))
-        self._slide_animation.finished.connect(self.slide_animation_finished)
-        self._slide_target = window.windowTopOffset
+    def _springs_settled(self) -> bool:
+        return (
+            self._width == self._target_width
+            and self._height == self._target_height
+            and self._velocity_width == 0.0
+            and self._velocity_height == 0.0
+        )
 
-        self._spring_curve = QEasingCurve(QEasingCurve.Type.OutBack)
-        self._smooth_curve = QEasingCurve(QEasingCurve.Type.InOutCubic)
+    @property
+    def springs_settled(self) -> bool:
+        return self._tween is None and self._springs_settled()
 
     @property
     def is_size_animating(self) -> bool:
-        return self._size_group.state() == QParallelAnimationGroup.State.Running
+        return self._size_animating or self._wave is not None
+
+    @property
+    def is_slide_animating(self) -> bool:
+        return self._slide_active
+
+    @property
+    def is_animating(self) -> bool:
+        return self.is_size_animating or self._slide_active
 
     def animate_size(
         self,
@@ -206,59 +318,211 @@ class IslandAnimationManager(QObject):
         duration_ms: int = EXPAND_DURATION_MS,
         force: bool = False,
     ) -> None:
-        target_size = (float(target_width), float(target_height))
-        if (
-            not force
-            and self._size_group.state() == QParallelAnimationGroup.State.Running
-            and target_size == self._target_size
-        ):
+        target_width = float(target_width)
+        target_height = float(target_height)
+        same_target = (
+            target_width == self._target_width and target_height == self._target_height
+        )
+        animating = (
+            self._wave is not None
+            or self._tween is not None
+            or self._velocity_width != 0.0
+            or self._velocity_height != 0.0
+            or self._width != target_width
+            or self._height != target_height
+        )
+        if not force and same_target and animating:
             return
 
-        self._size_group.stop()
-        self._target_size = target_size
-        current_width = float(self._window.capsuleWidth)
-        current_height = float(self._window.capsuleHeight)
-
-        animations = (
-            (self._width_animation, current_width, target_size[0]),
-            (self._height_animation, current_height, target_size[1]),
+        self._target_width = target_width
+        self._target_height = target_height
+        self._phase = "expand" if use_spring else "collapse"
+        now = time.monotonic()
+        kind = (
+            "toast"
+            if target_width == float(TOAST_WIDTH) and target_height == float(TOAST_HEIGHT)
+            else "expand"
         )
-        for animation, start_value, end_value in animations:
-            animation.setDuration(duration_ms)
-            animation.setStartValue(start_value)
-            animation.setEndValue(end_value)
-            animation.setEasingCurve(
-                self._spring_curve if use_spring else self._smooth_curve
+
+        if self._window.reduced_motion:
+            duration = (
+                REDUCED_EXPAND_SECONDS if use_spring else REDUCED_COLLAPSE_SECONDS
             )
-        self._size_group.start()
+            self._tween = {
+                "from_w": self._width,
+                "from_h": self._height,
+                "to_w": target_width,
+                "to_h": target_height,
+                "start": now,
+                "duration": duration,
+                "collapse": not use_spring,
+            }
+            self._wave = None
+            self._velocity_width = 0.0
+            self._velocity_height = 0.0
+        else:
+            self._tween = None
+            if use_spring:
+                duration = (
+                    WAVE_TOAST_DURATION_SECONDS
+                    if kind == "toast"
+                    else WAVE_DURATION_SECONDS
+                )
+                self._wave = {
+                    "start": now,
+                    "duration": duration,
+                    "target_width": target_width,
+                    "kind": kind,
+                }
+            else:
+                self._wave = None
+        self._size_animating = True
+        self._window._wake_ticker()
 
     def snap_size(self, target_width: float, target_height: float) -> None:
-        self._size_group.stop()
-        self._target_size = (float(target_width), float(target_height))
-        self._window.capsuleWidth = float(target_width)
-        self._window.capsuleHeight = float(target_height)
+        self._target_width = float(target_width)
+        self._target_height = float(target_height)
+        self._width = self._target_width
+        self._height = self._target_height
+        self._velocity_width = 0.0
+        self._velocity_height = 0.0
+        self._tween = None
+        self._wave = None
+        self._size_animating = False
+        self._window._set_capsule_size(self._width, self._height)
+
+    def switch_to_reduced_tween(self) -> None:
+        """Превращает текущую анимацию в короткий fade без волны."""
+        self._wave = None
+        self._tween = {
+            "from_w": self._width,
+            "from_h": self._height,
+            "to_w": self._target_width,
+            "to_h": self._target_height,
+            "start": time.monotonic(),
+            "duration": (
+                REDUCED_COLLAPSE_SECONDS
+                if self._phase == "collapse"
+                else REDUCED_EXPAND_SECONDS
+            ),
+            "collapse": self._phase == "collapse",
+        }
+        self._velocity_width = 0.0
+        self._velocity_height = 0.0
+        self._size_animating = True
+
+    def wave_frame(self, now: float) -> Optional[WaveFrame]:
+        if self._wave is None or self._window.reduced_motion:
+            return None
+        wave = self._wave
+        t = max(0.0, min(1.0, (now - wave["start"]) / wave["duration"]))
+        radius = _ease_out_cubic(t) * (wave["target_width"] / 2.0 + WAVE_TARGET_MARGIN)
+        envelope = min(1.0, t * 9.0) * (max(0.0, 1.0 - t) ** 1.35)
+        return WaveFrame(t, radius, envelope, wave["target_width"], wave["kind"])
+
+    def step(self, dt: float, now: float) -> None:
+        if self._tween is not None:
+            tween = self._tween
+            progress = max(
+                0.0, min(1.0, (now - tween["start"]) / tween["duration"])
+            )
+            eased = (
+                _ease_in_out_cubic(progress)
+                if tween["collapse"]
+                else _ease_out_cubic(progress)
+            )
+            self._width = tween["from_w"] + (tween["to_w"] - tween["from_w"]) * eased
+            self._height = tween["from_h"] + (tween["to_h"] - tween["from_h"]) * eased
+            if progress >= 1.0:
+                self._width = tween["to_w"]
+                self._height = tween["to_h"]
+                self._tween = None
+            self._window._set_capsule_size(self._width, self._height)
+        elif not self._springs_settled():
+            stiffness, damping_ratio = (
+                SPRING_COLLAPSE if self._phase == "collapse" else SPRING_EXPAND
+            )
+            damping = 2.0 * damping_ratio * math.sqrt(stiffness)
+            dt_sim = min(0.07, dt)
+            steps = max(1, int(math.ceil(dt_sim / (1.0 / 240.0))))
+            step_h = dt_sim / steps
+            for _ in range(steps):
+                accel = (
+                    -stiffness * (self._width - self._target_width)
+                    - damping * self._velocity_width
+                )
+                self._velocity_width += accel * step_h
+                self._width += self._velocity_width * step_h
+                accel = (
+                    -stiffness * (self._height - self._target_height)
+                    - damping * self._velocity_height
+                )
+                self._velocity_height += accel * step_h
+                self._height += self._velocity_height * step_h
+
+            if (
+                abs(self._width - self._target_width) < 0.04
+                and abs(self._velocity_width) < 0.7
+            ):
+                self._width = self._target_width
+                self._velocity_width = 0.0
+            if (
+                abs(self._height - self._target_height) < 0.04
+                and abs(self._velocity_height) < 0.7
+            ):
+                self._height = self._target_height
+                self._velocity_height = 0.0
+            self._width = max(1.0, self._width)
+            self._height = max(1.0, self._height)
+            self._window._set_capsule_size(self._width, self._height)
+
+        if self._wave is not None and now - self._wave["start"] >= self._wave["duration"]:
+            self._wave = None
+
+        if (
+            self._tween is None
+            and self._wave is None
+            and self._springs_settled()
+            and self._size_animating
+        ):
+            self._size_animating = False
+            self.size_animation_finished.emit()
+
+        if self._slide_active:
+            progress = max(
+                0.0, min(1.0, (now - self._slide_start) / self._slide_duration)
+            )
+            offset = _lerp(
+                self._slide_from, self._slide_target, _ease_in_out_cubic(progress)
+            )
+            self._slide_offset = offset
+            self._window._set_slide_offset(offset)
+            if progress >= 1.0:
+                self._slide_active = False
+                self._slide_offset = self._slide_target
+                self._window._set_slide_offset(self._slide_target)
+                self.slide_animation_finished.emit()
 
     def slide_to(self, target_offset: float, force: bool = False) -> None:
-        if (
-            not force
-            and self._slide_animation.state() == QPropertyAnimation.State.Running
-            and self._slide_target == target_offset
-        ):
+        target = float(target_offset)
+        if not force and self._slide_active and self._slide_target == target:
             return
-        self._slide_animation.stop()
-        self._slide_target = float(target_offset)
-        self._slide_animation.setStartValue(float(self._window.windowTopOffset))
-        self._slide_animation.setEndValue(float(target_offset))
-        self._slide_animation.start()
+        self._slide_from = float(self._window.windowTopOffset)
+        self._slide_target = target
+        self._slide_start = time.monotonic()
+        self._slide_duration = (
+            REDUCED_SLIDE_SECONDS
+            if self._window.reduced_motion
+            else SLIDE_DURATION_SECONDS
+        )
+        self._slide_active = True
+        self._window._wake_ticker()
 
     def snap_slide(self, target_offset: float) -> None:
-        self._slide_animation.stop()
+        self._slide_active = False
         self._slide_target = float(target_offset)
-        self._window.windowTopOffset = float(target_offset)
-
-    @property
-    def is_slide_animating(self) -> bool:
-        return self._slide_animation.state() == QPropertyAnimation.State.Running
+        self._slide_from = self._slide_target
+        self._window.windowTopOffset = self._slide_target
 
 
 class IslandWindow(QWidget):
@@ -290,14 +554,23 @@ class IslandWindow(QWidget):
         self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setWindowTitle("DOROGOY ISLAND")
+        self.setFixedSize(WIN_WIDTH, WIN_HEIGHT)
+
+        stored_reduced_motion = load_state().get("reduced_motion")
+        if isinstance(stored_reduced_motion, bool):
+            self._reduced_motion = stored_reduced_motion
+        else:
+            self._reduced_motion = detect_reduced_motion()
 
         self._capsule_width = float(IDLE_WIDTH)
         self._capsule_height = float(IDLE_HEIGHT)
         self._slide_offset = 0.0
         self._primary_screen = None
         self._capsule_path = _rounded_path(
-            QRectF(0.5, 0.5, IDLE_WIDTH - 1.0, IDLE_HEIGHT - 1.0), IDLE_HEIGHT / 2.0
+            QRectF(0.0, 0.0, IDLE_WIDTH, IDLE_HEIGHT), IDLE_HEIGHT / 2.0
         )
+        self._capsule_hit_path = QPainterPath()
+        self._refresh_capsule_path()
 
         self._mode = IslandMode.IDLE
         self._toast_kind: Optional[ToastKind] = None
@@ -324,12 +597,21 @@ class IslandWindow(QWidget):
 
         self._artwork_key = ""
         self._artwork_pixmap: Optional[QPixmap] = None
+        self._artwork_pop = 0.0
         self._media_accent_current = QColor(ACCENT_COLOR)
         self._media_accent_target = QColor(ACCENT_COLOR)
         self._marquee_offset_pixels = 0.0
-        self._last_marquee_tick = time.monotonic()
-        self._clock_display = ""
-        self._clock_minute_stamp = -1
+        self._title_width = 0.0
+        self._marquee_needed = False
+        self._marquee_title = ""
+        self._clock_display = time.strftime("%H:%M")
+
+        self._halo_sprites: dict[int, QPixmap] = {}
+        self._glow_cache_key: Optional[tuple[int, int, int, int]] = None
+        self._glow_cache_brush: Optional[QBrush] = None
+        self._paint_wave: Optional[WaveFrame] = None
+        self._paint_cx = EXPANDED_WIDTH / 2.0
+        self._paint_now = time.monotonic()
 
         self._media_position_base = 0.0
         self._media_position_stamp = time.monotonic()
@@ -359,7 +641,7 @@ class IslandWindow(QWidget):
         self._clear_file_rectangle = QRectF()
 
         self._visual_phase = 0.0
-        self._last_refresh_tick = time.monotonic()
+        self._last_tick = time.monotonic()
 
         self._animation_manager = IslandAnimationManager(self)
         self._animation_manager.size_animation_finished.connect(
@@ -374,49 +656,94 @@ class IslandWindow(QWidget):
         self._toast_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._toast_timer.timeout.connect(self._finish_toast)
 
-        self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(REFRESH_INTERVAL_MS)
-        self._refresh_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._refresh_timer.timeout.connect(self._on_refresh_tick)
+        # Единственный тикер анимации: single-shot, запускается только когда
+        # есть движение, и засыпает, когда на экране ничего не меняется.
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setSingleShot(True)
+        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._frame_timer.timeout.connect(self._on_frame_tick)
 
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setSingleShot(True)
+        self._clock_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._clock_timer.timeout.connect(self._on_clock_tick)
+
+        self._refresh_title_metrics()
         self._bind_primary_screen()
         self._position_window()
         QGuiApplication.instance().primaryScreenChanged.connect(
             self._on_primary_screen_changed
         )
+        self._schedule_clock_tick()
 
-    # ----- свойства, используемые QPropertyAnimation ---------------------
-    @pyqtProperty(float)
+    # ----- свойства размеров и смещения ----------------------------------
+    @property
     def capsuleWidth(self) -> float:
         return self._capsule_width
 
-    @capsuleWidth.setter
-    def capsuleWidth(self, value: float) -> None:
-        self._capsule_width = max(1.0, float(value))
-        self._position_window()
-        self._refresh_capsule_path()
-        self.update()
-
-    @pyqtProperty(float)
+    @property
     def capsuleHeight(self) -> float:
         return self._capsule_height
 
-    @capsuleHeight.setter
-    def capsuleHeight(self, value: float) -> None:
-        self._capsule_height = max(1.0, float(value))
-        self._position_window()
-        self._refresh_capsule_path()
-        self.update()
-
-    @pyqtProperty(float)
+    @property
     def windowTopOffset(self) -> float:
         return self._slide_offset
 
     @windowTopOffset.setter
     def windowTopOffset(self, value: float) -> None:
-        self._slide_offset = float(value)
+        self._set_slide_offset(float(value))
+
+    @property
+    def reduced_motion(self) -> bool:
+        return self._reduced_motion
+
+    def set_reduced_motion(self, enabled: bool, persist: bool = True) -> None:
+        """Включает или выключает облегчённые анимации."""
+        enabled = bool(enabled)
+        if persist:
+            update_state(reduced_motion=enabled)
+        if self._reduced_motion == enabled:
+            return
+        self._reduced_motion = enabled
+        if enabled:
+            self._marquee_offset_pixels = 0.0
+            self._displayed_cpu = self._system_stats.cpu_percent
+            self._displayed_memory = self._system_stats.memory_percent
+            self._displayed_volume = float(self._volume_level)
+            self._media_accent_current = QColor(self._media_accent_target)
+            self._artwork_pop = 0.0
+            if self._animation_manager.is_size_animating:
+                self._animation_manager.switch_to_reduced_tween()
+        self.update()
+        self._wake_ticker()
+        LOGGER.info(
+            "Уменьшенное движение: %s", "включено" if enabled else "выключено"
+        )
+
+    def _set_capsule_size(self, width: float, height: float) -> None:
+        width = max(1.0, float(width))
+        height = max(1.0, float(height))
+        if width == self._capsule_width and height == self._capsule_height:
+            return
+        self._capsule_width = width
+        self._capsule_height = height
+        self._refresh_capsule_path()
+        self.update()
+
+    def _set_slide_offset(self, offset: float) -> None:
+        offset = float(offset)
+        if offset == self._slide_offset:
+            return
+        self._slide_offset = offset
         self._position_window()
         self.update()
+
+    def _capsule_offset(self) -> tuple[float, float]:
+        return ((WIN_WIDTH - self._capsule_width) / 2.0, float(ISLAND_TOP))
+
+    def _to_capsule_point(self, point: QPointF) -> QPointF:
+        offset_x, offset_y = self._capsule_offset()
+        return QPointF(point.x() - offset_x, point.y() - offset_y)
 
     # ----- геометрия и экраны --------------------------------------------
     def _bind_primary_screen(self) -> None:
@@ -442,19 +769,23 @@ class IslandWindow(QWidget):
         if screen is None:
             return
         screen_geometry = screen.geometry()
-        width = max(1, int(round(self._capsule_width)))
-        height = max(1, int(round(self._capsule_height)))
-        x = screen_geometry.center().x() - width // 2
-        y = screen_geometry.top() + TOP_MARGIN + int(round(self._slide_offset))
-        target_rectangle = QRect(x, y, width, height)
+        x = screen_geometry.x() + (screen_geometry.width() - WIN_WIDTH) // 2
+        y = screen_geometry.top() + int(round(self._slide_offset))
+        target_rectangle = QRect(x, y, WIN_WIDTH, WIN_HEIGHT)
         if self.geometry() != target_rectangle:
             self.setGeometry(target_rectangle)
 
     def _refresh_capsule_path(self) -> None:
         radius = self.capsule_radius
-        self._capsule_path = _rounded_path(
-            QRectF(0.0, 0.0, self._capsule_width, self._capsule_height), radius
+        width = self._capsule_width
+        height = self._capsule_height
+        self._capsule_path = _rounded_path(QRectF(0.0, 0.0, width, height), radius)
+        self._capsule_border_path = _rounded_path(
+            QRectF(0.5, 0.5, max(1.0, width - 1.0), max(1.0, height - 1.0)),
+            max(1.0, radius - 0.5),
         )
+        offset_x, offset_y = self._capsule_offset()
+        self._capsule_hit_path = self._capsule_path.translated(offset_x, offset_y)
 
     @property
     def capsule_radius(self) -> float:
@@ -469,14 +800,14 @@ class IslandWindow(QWidget):
         if not self.isVisible():
             self.show()
         self.raise_()
-        self._start_refresh_timer()
+        self._wake_ticker()
         QTimer.singleShot(80, self._update_hover_from_cursor)
 
     def _update_hover_from_cursor(self) -> None:
         if not self.isVisible() or not self._interaction_enabled:
             return
-        local_point = self.mapFromGlobal(QCursor.pos())
-        is_inside = self._capsule_path.contains(QPointF(local_point))
+        local_point = self._to_capsule_point(QPointF(self.mapFromGlobal(QCursor.pos())))
+        is_inside = self._capsule_path.contains(local_point)
         if is_inside and not self._hovered:
             self._hovered = True
             self._expand_if_possible()
@@ -487,20 +818,31 @@ class IslandWindow(QWidget):
     # ----- публичные обновления состояния --------------------------------
     def apply_media_snapshot(self, snapshot: MediaSnapshot) -> None:
         previous_title = self._media.title
+        previous_artwork_key = self._artwork_key
         extrapolated_position = self._display_position_seconds()
         now = time.monotonic()
         self._media = snapshot
-        if snapshot.artwork_key != self._artwork_key:
+        if snapshot.artwork_key != previous_artwork_key:
             self._artwork_key = snapshot.artwork_key
             self._artwork_pixmap, accent_color = self._decode_artwork(
                 snapshot.artwork_bytes
             )
             self._media_accent_target = accent_color or QColor(ACCENT_COLOR)
+            media_visible = (
+                self._mode is IslandMode.EXPANDED and self._media.is_active
+            )
+            self._artwork_pop = (
+                1.0
+                if snapshot.artwork_key and media_visible and not self._reduced_motion
+                else 0.0
+            )
         if not snapshot.is_available:
             self._media_accent_target = QColor(ACCENT_COLOR)
+        if self._reduced_motion:
+            self._media_accent_current = QColor(self._media_accent_target)
         if snapshot.title != previous_title:
             self._marquee_offset_pixels = 0.0
-            self._last_marquee_tick = now
+            self._refresh_title_metrics()
         if snapshot.is_private:
             self._marquee_offset_pixels = 0.0
         if now >= self._seek_settle_until:
@@ -525,6 +867,17 @@ class IslandWindow(QWidget):
                 self._media_position_stamp = now
             self._last_reported_position = reported_position
         self.update()
+        self._wake_ticker()
+
+    def _refresh_title_metrics(self) -> None:
+        title = self._media.display_title
+        if title == self._marquee_title:
+            return
+        self._marquee_title = title
+        self._title_width = _make_metrics(15, QFont.Weight.DemiBold).horizontalAdvance(
+            title
+        )
+        self._marquee_needed = self._title_width > (EXPANDED_WIDTH - 120.0)
 
     def set_discord_presence_state(self, enabled: bool, status: str = "") -> None:
         """Синхронизирует кнопку RPC с состоянием присутствия."""
@@ -541,6 +894,14 @@ class IslandWindow(QWidget):
         self._system_stats = snapshot
         self._cpu_history.append(max(0.0, min(100.0, snapshot.cpu_percent)))
         self._memory_history.append(max(0.0, min(100.0, snapshot.memory_percent)))
+        if self._reduced_motion:
+            self._displayed_cpu = max(0.0, min(100.0, snapshot.cpu_percent))
+            self._displayed_memory = max(0.0, min(100.0, snapshot.memory_percent))
+            if self._mode is IslandMode.EXPANDED and not self._is_expanded_media():
+                self.update()
+        elif self._mode is IslandMode.EXPANDED and not self._is_expanded_media():
+            # Будим тикер только когда дашборд реально виден на экране.
+            self._wake_ticker()
 
     def apply_volume_snapshot(self, snapshot: VolumeSnapshot) -> None:
         if not snapshot.is_available:
@@ -569,6 +930,11 @@ class IslandWindow(QWidget):
                 self.update()
         elif self._toast_kind is ToastKind.VOLUME:
             self._toast_timer.start(VOLUME_TOAST_DURATION_MS)
+        if self._reduced_motion:
+            self._displayed_volume = float(self._volume_level)
+        if self._toast_kind is ToastKind.VOLUME:
+            self.update()
+            self._wake_ticker()
 
     def _load_persisted_buffer(self) -> Optional[str]:
         state = load_state()
@@ -622,24 +988,24 @@ class IslandWindow(QWidget):
                 self._toast_timer.stop()
                 self._usb_event = None
                 self._animation_manager.snap_size(IDLE_WIDTH, IDLE_HEIGHT)
-                self._stop_refresh_timer()
+                self._stop_ticker()
                 return
-            hidden_offset = -float(self.height() + TOP_MARGIN + 40)
+            hidden_offset = -float(WIN_HEIGHT + 60)
             if animated:
                 self._animation_manager.slide_to(hidden_offset, force=True)
             else:
                 self._animation_manager.snap_slide(hidden_offset)
                 self.hide()
                 self._is_hidden_by_suppression = True
-                self._stop_refresh_timer()
+                self._stop_ticker()
         else:
             self._is_hidden_by_suppression = False
             self._position_window()
             if not self.isVisible():
                 self.show()
             self.raise_()
-            self._start_refresh_timer()
             self._animation_manager.slide_to(0.0, force=True)
+            self._wake_ticker()
             QTimer.singleShot(90, self._update_hover_from_cursor)
 
     def _on_slide_animation_finished(self) -> None:
@@ -652,23 +1018,120 @@ class IslandWindow(QWidget):
             self._toast_timer.stop()
             self._usb_event = None
             self._animation_manager.snap_size(IDLE_WIDTH, IDLE_HEIGHT)
-            self._stop_refresh_timer()
+            self._stop_ticker()
         else:
             self._is_hidden_by_suppression = False
-            self._start_refresh_timer()
+            self._wake_ticker()
 
     def _on_size_animation_finished(self) -> None:
         self.update()
 
-    def _start_refresh_timer(self) -> None:
-        self._last_refresh_tick = time.monotonic()
-        if not self._refresh_timer.isActive():
-            self._refresh_timer.start()
+    # ----- тикер: сон, 30 fps в покое, 60 fps в движении -----------------
+    def _accent_needs_smoothing(self) -> bool:
+        return max(
+            abs(self._media_accent_current.red() - self._media_accent_target.red()),
+            abs(self._media_accent_current.green() - self._media_accent_target.green()),
+            abs(self._media_accent_current.blue() - self._media_accent_target.blue()),
+        ) > 0
 
-    def _stop_refresh_timer(self) -> None:
-        if self._refresh_timer.isActive():
-            self._refresh_timer.stop()
+    def _volume_needs_smoothing(self) -> bool:
+        return (
+            self._volume_initialized
+            and abs(self._displayed_volume - float(self._volume_level)) > 0.05
+        )
 
+    def _stats_need_smoothing(self) -> bool:
+        cpu_target = max(0.0, min(100.0, self._system_stats.cpu_percent))
+        memory_target = max(0.0, min(100.0, self._system_stats.memory_percent))
+        return (
+            abs(self._displayed_cpu - cpu_target) > 0.2
+            or abs(self._displayed_memory - memory_target) > 0.2
+        )
+
+    def _only_idle_motion(self) -> bool:
+        return (
+            not self._animation_manager.is_animating
+            and self._mode is IslandMode.IDLE
+            and self._media.is_playing
+            and not self._reduced_motion
+            and not self._accent_needs_smoothing()
+            and self._artwork_pop <= 0.001
+        )
+
+    def _needs_continuous_updates(self) -> bool:
+        if self._animation_manager.is_animating:
+            return True
+        if not self._reduced_motion and self._accent_needs_smoothing():
+            return True
+        if self._artwork_pop > 0.001:
+            return True
+        if self._mode is IslandMode.EXPANDED:
+            if self._is_expanded_media():
+                if self._media.is_playing:
+                    return True
+                if self._marquee_needed and not self._reduced_motion:
+                    return True
+            elif not self._reduced_motion and self._stats_need_smoothing():
+                return True
+        if (
+            self._mode is IslandMode.IDLE
+            and self._media.is_playing
+            and not self._reduced_motion
+        ):
+            return True
+        if (
+            self._toast_kind is ToastKind.VOLUME
+            and not self._reduced_motion
+            and self._volume_needs_smoothing()
+        ):
+            return True
+        return False
+
+    def _wake_ticker(self) -> None:
+        if self._is_hidden_by_suppression or not self.isVisible():
+            return
+        if not self._needs_continuous_updates():
+            return
+        if self._frame_timer.isActive():
+            return
+        self._last_tick = time.monotonic()
+        self._frame_timer.start(
+            IDLE_TICK_MS if self._only_idle_motion() else ACTIVE_TICK_MS
+        )
+
+    def _schedule_next_tick(self, now: float) -> None:
+        if self._is_hidden_by_suppression or not self.isVisible():
+            return
+        if not self._needs_continuous_updates():
+            return
+        self._last_tick = now
+        self._frame_timer.start(
+            IDLE_TICK_MS if self._only_idle_motion() else ACTIVE_TICK_MS
+        )
+
+    def _stop_ticker(self) -> None:
+        if self._frame_timer.isActive():
+            self._frame_timer.stop()
+
+    def _on_frame_tick(self) -> None:
+        now = time.monotonic()
+        delta_seconds = min(0.06, max(0.001, now - self._last_tick))
+        self._last_tick = now
+        self._advance(delta_seconds, now)
+        self.update()
+        self._schedule_next_tick(now)
+
+    def _schedule_clock_tick(self) -> None:
+        current = time.time()
+        next_minute = (int(current) // 60 + 1) * 60 + 0.08
+        delay_ms = max(500, int((next_minute - current) * 1000))
+        self._clock_timer.start(delay_ms)
+
+    def _on_clock_tick(self) -> None:
+        self._clock_display = time.strftime("%H:%M")
+        if self.isVisible():
+            self.update()
+        self._schedule_clock_tick()
 
     # ----- машина состояний ----------------------------------------------
     def _expand_if_possible(self) -> None:
@@ -703,23 +1166,27 @@ class IslandWindow(QWidget):
     def _show_toast(self, kind: ToastKind) -> None:
         if self.is_suppressed:
             return
-        self._toast_kind = kind
-        self._mode = (
+        target_mode = (
             IslandMode.VOLUME_TOAST if kind is ToastKind.VOLUME else IslandMode.USB_TOAST
         )
+        already_active = self._toast_kind is kind and self._mode is target_mode
+        self._toast_kind = kind
+        self._mode = target_mode
         duration = (
             VOLUME_TOAST_DURATION_MS
             if kind is ToastKind.VOLUME
             else USB_TOAST_DURATION_MS
         )
         self._toast_timer.start(duration)
-        self._animation_manager.animate_size(
-            TOAST_WIDTH,
-            TOAST_HEIGHT,
-            use_spring=True,
-            duration_ms=TOAST_OPEN_DURATION_MS,
-        )
+        if not already_active:
+            self._animation_manager.animate_size(
+                TOAST_WIDTH,
+                TOAST_HEIGHT,
+                use_spring=True,
+                duration_ms=TOAST_OPEN_DURATION_MS,
+            )
         self.update()
+        self._wake_ticker()
 
     def _finish_toast(self) -> None:
         if self._toast_kind is None:
@@ -749,50 +1216,84 @@ class IslandWindow(QWidget):
         self.update()
 
     # ----- плавное обновление визуальных значений ------------------------
-    def _on_refresh_tick(self) -> None:
-        now = time.monotonic()
-        delta_seconds = min(0.12, max(0.001, now - self._last_refresh_tick))
-        self._last_refresh_tick = now
+    def _advance(self, delta_seconds: float, now: float) -> None:
+        self._animation_manager.step(delta_seconds, now)
         self._visual_phase += delta_seconds
 
-        current_minute = int(now // 60)
-        if current_minute != self._clock_minute_stamp:
-            self._clock_minute_stamp = current_minute
-            self._clock_display = time.strftime("%H:%M")
+        cpu_target = max(0.0, min(100.0, self._system_stats.cpu_percent))
+        memory_target = max(0.0, min(100.0, self._system_stats.memory_percent))
 
-        smoothing = 1.0 - math.exp(-delta_seconds * 7.5)
-        self._displayed_cpu += (
-            self._system_stats.cpu_percent - self._displayed_cpu
-        ) * smoothing
-        self._displayed_memory += (
-            self._system_stats.memory_percent - self._displayed_memory
-        ) * smoothing
-        if self._volume_initialized:
-            self._displayed_volume += (
-                float(self._volume_level) - self._displayed_volume
-            ) * (1.0 - math.exp(-delta_seconds * 10.0))
-
-        if self._media_accent_current != self._media_accent_target:
-            self._media_accent_current = _mix_colors(
-                self._media_accent_current,
-                self._media_accent_target,
-                1.0 - math.exp(-delta_seconds * 6.0),
-            )
-
-        if self._mode is IslandMode.EXPANDED and self._is_expanded_media():
-            title_font = _make_font(15, QFont.Weight.DemiBold)
-            title_width = QFontMetricsF(title_font).horizontalAdvance(
-                self._media.display_title
-            )
-            available_width = max(100.0, self._capsule_width - 128.0)
-            if title_width > available_width:
-                self._marquee_offset_pixels += delta_seconds * 26.0
-                cycle_width = title_width + 42.0
-                if self._marquee_offset_pixels > cycle_width:
-                    self._marquee_offset_pixels = 0.0
+        if self._reduced_motion:
+            self._displayed_cpu = cpu_target
+            self._displayed_memory = memory_target
+            if self._volume_initialized:
+                self._displayed_volume = float(self._volume_level)
+            self._media_accent_current = QColor(self._media_accent_target)
+            self._artwork_pop = 0.0
+        else:
+            smoothing = 1.0 - math.exp(-delta_seconds * 7.5)
+            if abs(self._displayed_cpu - cpu_target) > 0.15:
+                self._displayed_cpu += (cpu_target - self._displayed_cpu) * smoothing
+                if abs(self._displayed_cpu - cpu_target) < 0.15:
+                    self._displayed_cpu = cpu_target
             else:
-                self._marquee_offset_pixels = 0.0
-        self.update()
+                self._displayed_cpu = cpu_target
+
+            if abs(self._displayed_memory - memory_target) > 0.15:
+                self._displayed_memory += (
+                    memory_target - self._displayed_memory
+                ) * smoothing
+                if abs(self._displayed_memory - memory_target) < 0.15:
+                    self._displayed_memory = memory_target
+            else:
+                self._displayed_memory = memory_target
+
+            if self._volume_initialized:
+                volume_delta = float(self._volume_level) - self._displayed_volume
+                if abs(volume_delta) > 0.05:
+                    self._displayed_volume += volume_delta * (
+                        1.0 - math.exp(-delta_seconds * 10.0)
+                    )
+                    if abs(self._displayed_volume - float(self._volume_level)) < 0.05:
+                        self._displayed_volume = float(self._volume_level)
+                else:
+                    self._displayed_volume = float(self._volume_level)
+
+            if self._media_accent_current != self._media_accent_target:
+                self._media_accent_current = _mix_colors(
+                    self._media_accent_current,
+                    self._media_accent_target,
+                    1.0 - math.exp(-delta_seconds * 6.5),
+                )
+                if max(
+                    abs(
+                        self._media_accent_current.red()
+                        - self._media_accent_target.red()
+                    ),
+                    abs(
+                        self._media_accent_current.green()
+                        - self._media_accent_target.green()
+                    ),
+                    abs(
+                        self._media_accent_current.blue()
+                        - self._media_accent_target.blue()
+                    ),
+                ) < 1:
+                    self._media_accent_current = QColor(self._media_accent_target)
+
+            if self._artwork_pop > 0.0:
+                self._artwork_pop = max(0.0, self._artwork_pop - delta_seconds * 3.4)
+
+        if (
+            self._mode is IslandMode.EXPANDED
+            and self._is_expanded_media()
+            and self._marquee_needed
+            and not self._reduced_motion
+        ):
+            self._marquee_offset_pixels += delta_seconds * 26.0
+            cycle_width = self._title_width + 42.0
+            if self._marquee_offset_pixels > cycle_width:
+                self._marquee_offset_pixels -= cycle_width
 
     def _is_expanded_media(self) -> bool:
         return self._media.is_active
@@ -824,12 +1325,14 @@ class IslandWindow(QWidget):
         ratio = (x_coordinate - left) / (right - left)
         percent = max(0, min(100, int(round(max(0.0, min(1.0, ratio)) * 100))))
         self._volume_level = percent
-        self._displayed_volume = float(percent)
+        if self._reduced_motion:
+            self._displayed_volume = float(percent)
         if percent != self._last_volume_command:
             self._last_volume_command = percent
             self.volume_change_requested.emit(percent)
         self._toast_timer.start(VOLUME_TOAST_DURATION_MS)
         self.update()
+        self._wake_ticker()
 
     def _show_volume_feedback(self) -> None:
         if not self._volume_initialized:
@@ -840,6 +1343,7 @@ class IslandWindow(QWidget):
         if self._toast_kind is ToastKind.VOLUME:
             self._toast_timer.start(VOLUME_TOAST_DURATION_MS)
             self.update()
+            self._wake_ticker()
             return
         self._show_toast(ToastKind.VOLUME)
 
@@ -852,12 +1356,15 @@ class IslandWindow(QWidget):
     # ----- события мыши и клавиатуры -------------------------------------
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
-        if not self._interaction_enabled:
+        if not self._interaction_enabled or not self.isVisible():
             return
-        self._hovered = True
-        if self._toast_kind is None:
-            self._expand_if_possible()
-        self.update()
+        # Окно больше капсулы: реагируем на вход только в пределах капсулы.
+        local_point = self._to_capsule_point(event.position())
+        if self._capsule_path.contains(local_point):
+            self._hovered = True
+            if self._toast_kind is None:
+                self._expand_if_possible()
+            self.update()
 
     def leaveEvent(self, event) -> None:
         super().leaveEvent(event)
@@ -872,7 +1379,7 @@ class IslandWindow(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        point = event.position()
+        point = self._to_capsule_point(event.position())
 
         if self._toast_kind is ToastKind.VOLUME:
             if self._volume_icon_rectangle.contains(point):
@@ -950,11 +1457,12 @@ class IslandWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        point = self._to_capsule_point(event.position())
         if self._volume_scrub_active and self._toast_kind is ToastKind.VOLUME:
-            self._set_volume_from_x(event.position().x())
+            self._set_volume_from_x(point.x())
             return
         if self._progress_scrub_active:
-            self._seek_preview_seconds = self._position_from_x(event.position().x())
+            self._seek_preview_seconds = self._position_from_x(point.x())
             self.update()
             return
         if (
@@ -970,7 +1478,22 @@ class IslandWindow(QWidget):
                 self._start_file_drag()
                 return
 
-        control = self._control_at(event.position())
+        if not self._capsule_path.contains(point):
+            if self._hovered:
+                self._hovered = False
+                self._hovered_control = None
+                self.unsetCursor()
+                if self._toast_kind is None and not self._drag_export_active:
+                    self._collapse_if_possible()
+                self.update()
+            return
+
+        if self._interaction_enabled and not self._hovered:
+            self._hovered = True
+            if self._toast_kind is None:
+                self._expand_if_possible()
+
+        control = self._control_at(point)
         if control != self._hovered_control:
             self._hovered_control = control
             if control is not None:
@@ -978,7 +1501,7 @@ class IslandWindow(QWidget):
             elif (
                 self._mode is IslandMode.EXPANDED
                 and not self._media.is_active
-                and self._file_chip_rectangle.contains(event.position())
+                and self._file_chip_rectangle.contains(point)
                 and self._drop_file_path
             ):
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -1024,7 +1547,8 @@ class IslandWindow(QWidget):
         )
         if new_level != self._volume_level:
             self._volume_level = new_level
-            self._displayed_volume = float(new_level)
+            if self._reduced_motion:
+                self._displayed_volume = float(new_level)
             self._last_volume_command = new_level
             self.volume_change_requested.emit(new_level)
             self._show_volume_feedback()
@@ -1074,6 +1598,8 @@ class IslandWindow(QWidget):
 
     # ----- перетаскивание файлов -----------------------------------------
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        # Окно больше капсулы, поэтому принимаем перетаскивание в пределах
+        # всего окна: иначе OLE может отказать в приёме ещё на прозрачном поле.
         file_path = self._first_local_file_from_mime(event.mimeData())
         if file_path is None or self._media.is_active:
             event.ignore()
@@ -1087,6 +1613,7 @@ class IslandWindow(QWidget):
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:
         if self._first_local_file_from_mime(event.mimeData()) is None:
+            self._drag_hover_active = False
             event.ignore()
             return
         self._drag_hover_active = True
@@ -1300,7 +1827,7 @@ class IslandWindow(QWidget):
                 pixel_ratio = max(0.25, float(self.devicePixelRatioF()))
                 local_x = (x - window_rectangle.left) / pixel_ratio
                 local_y = (y - window_rectangle.top) / pixel_ratio
-                if self._capsule_path.contains(QPointF(local_x, local_y)):
+                if self._capsule_hit_path.contains(QPointF(local_x, local_y)):
                     return True, 1  # HTCLIENT
                 return True, -1  # HTTRANSPARENT
         except Exception:
@@ -1308,17 +1835,176 @@ class IslandWindow(QWidget):
         return False, 0
 
     # ----- рендеринг ------------------------------------------------------
+    def _reveal_at(self, anchor_x: float) -> tuple[float, float]:
+        """Возвращает (alpha, сдвиг по X) элемента контента по фронту волны."""
+        wave = self._paint_wave
+        if wave is None:
+            return 1.0, 0.0
+        distance = abs(anchor_x - self._paint_cx)
+        progress = max(0.0, min(1.0, (wave.radius - distance) / WAVE_REVEAL_BAND))
+        alpha = _smoothstep(progress)
+        eased = _ease_out_cubic(progress)
+        if anchor_x > self._paint_cx:
+            direction = 1.0
+        elif anchor_x < self._paint_cx:
+            direction = -1.0
+        else:
+            direction = 0.0
+        return alpha, -direction * (1.0 - eased) * WAVE_SLIDE_PX
+
+    def _halo_sprite(self) -> QPixmap:
+        accent = self._media_accent_current
+        key = accent.rgb()
+        sprite = self._halo_sprites.get(key)
+        if sprite is not None:
+            return sprite
+        size = 256
+        sprite = QPixmap(size, size)
+        sprite.fill(Qt.GlobalColor.transparent)
+        sprite_painter = QPainter(sprite)
+        sprite_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        gradient = QRadialGradient(size / 2.0, size / 2.0, size / 2.0)
+        tint = _mix_colors(accent, QColor("#FFFFFF"), 0.12)
+        gradient.setColorAt(
+            0.0, _color_with_alpha(tint, int(round(255 * WAVE_HALO_ALPHA)))
+        )
+        gradient.setColorAt(
+            0.55,
+            _color_with_alpha(tint, int(round(255 * WAVE_HALO_ALPHA * 0.42))),
+        )
+        gradient.setColorAt(1.0, _color_with_alpha(tint, 0))
+        sprite_painter.setPen(Qt.PenStyle.NoPen)
+        sprite_painter.setBrush(gradient)
+        sprite_painter.drawEllipse(QRectF(0.0, 0.0, size, size))
+        sprite_painter.end()
+        if len(self._halo_sprites) >= 6:
+            self._halo_sprites.clear()
+        self._halo_sprites[key] = sprite
+        return sprite
+
+    def _paint_wave_outer(
+        self,
+        painter: QPainter,
+        cx: float,
+        top: float,
+        width: float,
+        height: float,
+        wave: WaveFrame,
+    ) -> None:
+        envelope = wave.envelope
+        if envelope <= 0.002:
+            return
+
+        # Мягкое гало вокруг капсулы: кэшированный спрайт вместо градиента.
+        sprite = self._halo_sprite()
+        halo_width = width + 148.0
+        halo_height = height + 128.0
+        painter.save()
+        painter.setOpacity(min(1.0, envelope))
+        painter.drawPixmap(
+            QRectF(
+                cx - halo_width / 2.0,
+                top + height / 2.0 - halo_height / 2.0,
+                halo_width,
+                halo_height,
+            ),
+            sprite,
+            QRectF(sprite.rect()),
+        )
+        painter.restore()
+
+        # Тонкое кольцо, расходящееся от капсулы.
+        segment = wave.t
+        if 0.0 < segment < 1.0:
+            grow = _ease_out_cubic(segment) * WAVE_RING_GROW
+            alpha = ((1.0 - segment) ** 2.2) * WAVE_RING_ALPHA
+            if alpha > 0.003:
+                ex = grow
+                ey = grow * 0.6
+                ring_rect = QRectF(
+                    cx - width / 2.0 - ex,
+                    top - ey,
+                    width + ex * 2.0,
+                    height + ey * 2.0,
+                )
+                ring_radius = min((height + ey * 2.0) / 2.0, 30.0 + ex)
+                ring_color = _color_with_alpha(
+                    _mix_colors(self._media_accent_current, QColor("#FFFFFF"), 0.35),
+                    int(round(255 * alpha)),
+                )
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(ring_color, 1.2))
+                painter.drawPath(_rounded_path(ring_rect, ring_radius))
+
+    def _paint_wave_crest(
+        self, painter: QPainter, width: float, height: float, wave: WaveFrame
+    ) -> None:
+        if WAVE_CREST_ALPHA <= 0.0 or wave.envelope <= 0.002:
+            return
+        band = 56.0
+        peak = WAVE_CREST_ALPHA * wave.envelope
+        color = _mix_colors(self._media_accent_current, QColor("#FFFFFF"), 0.55)
+        center = width / 2.0
+        for sign in (-1.0, 1.0):
+            peak_x = center + sign * wave.radius
+            if peak_x + band < 0.0 or peak_x - band > width:
+                continue
+            gradient = QLinearGradient(peak_x - band, 0.0, peak_x + band, 0.0)
+            for step in range(11):
+                u = step / 10.0
+                d = (u - 0.5) * 2.0
+                alpha = peak * math.exp(-(d * d) * 3.4)
+                gradient.setColorAt(
+                    u, _color_with_alpha(color, int(round(255 * alpha)))
+                )
+            painter.fillRect(QRectF(peak_x - band, 0.0, band * 2.0, height), gradient)
+
+    def _paint_wave_rim(
+        self,
+        painter: QPainter,
+        width: float,
+        height: float,
+        radius: float,
+        wave: WaveFrame,
+    ) -> None:
+        if WAVE_RIM_ALPHA <= 0.0 or wave.envelope <= 0.002:
+            return
+        gradient = QLinearGradient(0.0, 0.0, width, 0.0)
+        steps = 28
+        color = _mix_colors(self._media_accent_current, QColor("#FFFFFF"), 0.42)
+        left_peak = width / 2.0 - wave.radius
+        right_peak = width / 2.0 + wave.radius
+        for index in range(steps + 1):
+            x = width * index / steps
+            d1 = (x - left_peak) / 24.0
+            d2 = (x - right_peak) / 24.0
+            alpha = WAVE_RIM_ALPHA * wave.envelope * (
+                math.exp(-d1 * d1) + math.exp(-d2 * d2)
+            )
+            gradient.setColorAt(
+                index / steps,
+                _color_with_alpha(color, int(round(255 * min(0.8, alpha)))),
+            )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QBrush(gradient), 1.25))
+        painter.drawPath(self._capsule_border_path)
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        width = float(self.width())
-        height = float(self.height())
+        width = float(self._capsule_width)
+        height = float(self._capsule_height)
         if width < 2.0 or height < 2.0:
             painter.end()
             return
+
+        now = time.monotonic()
+        self._paint_now = now
+        self._paint_wave = self._animation_manager.wave_frame(now)
+        self._paint_cx = width / 2.0
 
         self._media_control_rectangles = {}
         self._usb_open_rectangle = QRectF()
@@ -1330,11 +2016,27 @@ class IslandWindow(QWidget):
         self._volume_icon_rectangle = QRectF()
         self._volume_bar_rectangle = QRectF()
 
-        radius = min(height / 2.0, 30.0)
-        capsule_rectangle = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
-        capsule_path = _rounded_path(capsule_rectangle, max(1.0, radius - 0.5))
+        offset_x, offset_y = self._capsule_offset()
+        if self._paint_wave is not None:
+            self._paint_wave_outer(
+                painter,
+                offset_x + width / 2.0,
+                offset_y,
+                width,
+                height,
+                self._paint_wave,
+            )
 
-        painter.fillPath(capsule_path, BACKGROUND_COLOR)
+        painter.save()
+        painter.translate(offset_x, offset_y)
+
+        radius = min(height / 2.0, 30.0)
+        capsule_path = self._capsule_border_path
+
+        background = QLinearGradient(0.0, 0.0, 0.0, height)
+        background.setColorAt(0.0, BACKGROUND_TOP_COLOR)
+        background.setColorAt(1.0, BACKGROUND_BOTTOM_COLOR)
+        painter.fillPath(capsule_path, background)
 
         painter.save()
         painter.setClipPath(capsule_path)
@@ -1342,31 +2044,43 @@ class IslandWindow(QWidget):
             self._paint_toast_content(painter, width, height)
         else:
             self._paint_base_content(painter, width, height)
+        if self._paint_wave is not None:
+            self._paint_wave_crest(painter, width, height, self._paint_wave)
         painter.restore()
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(BORDER_COLOR, 1.0))
         painter.drawPath(capsule_path)
+        if self._paint_wave is not None:
+            self._paint_wave_rim(painter, width, height, radius, self._paint_wave)
 
         # Едва заметный блик по верхней кромке придаёт капсуле объём.
-        highlight_pen = QPen(_color_with_alpha(QColor("#FFFFFF"), 11), 1.0)
-        painter.setPen(highlight_pen)
-        highlight_rectangle = QRectF(10.0, 0.5, width - 20.0, height - 1.0)
-        highlight_path = QPainterPath()
-        highlight_path.moveTo(highlight_rectangle.left() + 8.0, 0.5)
-        highlight_path.lineTo(highlight_rectangle.right() - 8.0, 0.5)
-        painter.drawPath(highlight_path)
+        highlight_gradient = QLinearGradient(10.0, 0.0, width - 10.0, 0.0)
+        highlight_gradient.setColorAt(0.0, QColor(255, 255, 255, 0))
+        highlight_gradient.setColorAt(0.5, QColor(255, 255, 255, 18))
+        highlight_gradient.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(QPen(QBrush(highlight_gradient), 1.0))
+        painter.drawLine(QPointF(10.0, 0.9), QPointF(width - 10.0, 0.9))
 
+        painter.restore()
+        self._paint_wave = None
         painter.end()
 
     def _paint_base_content(self, painter: QPainter, width: float, height: float) -> None:
         width_progress = (width - IDLE_WIDTH) / float(EXPANDED_WIDTH - IDLE_WIDTH)
         expanded_alpha = _smoothstep((width_progress - 0.12) / 0.62)
         idle_alpha = 1.0 - expanded_alpha
+        wave = self._paint_wave
+        draw_panel = (
+            self._mode is IslandMode.EXPANDED
+            or expanded_alpha > 0.01
+            or wave is not None
+        )
 
-        if expanded_alpha > 0.01:
+        if draw_panel:
             painter.save()
-            painter.setOpacity(expanded_alpha)
+            if wave is None:
+                painter.setOpacity(painter.opacity() * expanded_alpha)
             if self._is_expanded_media():
                 self._paint_media_panel(painter, width, height)
             else:
@@ -1375,7 +2089,7 @@ class IslandWindow(QWidget):
 
         if idle_alpha > 0.01:
             painter.save()
-            painter.setOpacity(idle_alpha)
+            painter.setOpacity(painter.opacity() * idle_alpha)
             self._paint_idle_content(painter, width, height)
             painter.restore()
 
@@ -1443,30 +2157,47 @@ class IslandWindow(QWidget):
 
     def _paint_media_panel(self, painter: QPainter, width: float, height: float) -> None:
         self._paint_media_glow(painter, width, height)
-        artwork_size = 76.0
-        artwork_rectangle = QRectF(
-            14.0, (height - artwork_size) / 2.0, artwork_size, artwork_size
-        )
-        self._paint_artwork(painter, artwork_rectangle)
+
+        # Обложка всплывает по волне и слегка «пружинит» при смене трека.
+        alpha, offset = self._reveal_at(52.0)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(52.0 + offset, height / 2.0)
+            pop = 0.93 + 0.07 * _ease_out_cubic(1.0 - self._artwork_pop)
+            painter.scale(pop, pop)
+            if self._artwork_pop > 0.0:
+                painter.rotate(-0.04 * self._artwork_pop)
+            self._paint_artwork(painter, QRectF(-38.0, -38.0, 76.0, 76.0))
+            painter.restore()
+
         self._paint_media_text(painter, width, height)
         self._paint_media_controls(painter, width, height)
         self._paint_media_progress(painter, width, height)
         self._paint_discord_toggle(painter, width, height)
 
     def _paint_media_glow(self, painter: QPainter, width: float, height: float) -> None:
-        glow = QRadialGradient(
-            QPointF(width * 0.34, height * 0.52), max(120.0, width * 0.55)
-        )
-        glow.setColorAt(
-            0.0, _color_with_alpha(self._media_accent_current, 26)
-        )
-        glow.setColorAt(
-            0.55, _color_with_alpha(self._media_accent_current, 9)
-        )
-        glow.setColorAt(
-            1.0, _color_with_alpha(self._media_accent_current, 0)
-        )
-        painter.fillRect(QRectF(0.0, 0.0, width, height), glow)
+        glow_scale = 1.0
+        if self._paint_wave is not None:
+            glow_scale = _smoothstep(min(1.0, self._paint_wave.t * 2.4))
+        if glow_scale <= 0.01:
+            return
+        accent = self._media_accent_current
+        key = (accent.rgb(), int(round(width)), int(round(height)), 0)
+        if self._glow_cache_key != key or self._glow_cache_brush is None:
+            glow = QRadialGradient(
+                QPointF(width * 0.34, height * 0.52), max(120.0, width * 0.55)
+            )
+            glow.setColorAt(0.0, _color_with_alpha(accent, 26))
+            glow.setColorAt(0.55, _color_with_alpha(accent, 9))
+            glow.setColorAt(1.0, _color_with_alpha(accent, 0))
+            self._glow_cache_key = key
+            self._glow_cache_brush = QBrush(glow)
+        painter.save()
+        if glow_scale < 0.999:
+            painter.setOpacity(painter.opacity() * glow_scale)
+        painter.fillRect(QRectF(0.0, 0.0, width, height), self._glow_cache_brush)
+        painter.restore()
 
     def _paint_media_progress(
         self, painter: QPainter, width: float, height: float
@@ -1476,7 +2207,14 @@ class IslandWindow(QWidget):
             return
         track = QRectF(14.0, height - 8.0, max(20.0, width - 28.0), 3.0)
         self._progress_track_rectangle = track
-        self._progress_hit_rectangle = QRectF(6.0, height - 20.0, width - 12.0, 20.0)
+        wave = self._paint_wave
+
+        painter.save()
+        if wave is not None:
+            clip_half = wave.radius + 14.0
+            painter.setClipRect(
+                QRectF(width / 2.0 - clip_half, 0.0, clip_half * 2.0, height)
+            )
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#25252C"))
@@ -1509,6 +2247,12 @@ class IslandWindow(QWidget):
                 QPen(_color_with_alpha(self._media_accent_current, 210), 1.5)
             )
             painter.drawEllipse(QPointF(handle_x, track.center().y()), 3.8, 3.8)
+        painter.restore()
+
+        if wave is None or wave.t > 0.62:
+            self._progress_hit_rectangle = QRectF(
+                6.0, height - 20.0, width - 12.0, 20.0
+            )
 
     def _paint_artwork(self, painter: QPainter, rectangle: QRectF) -> None:
         painter.save()
@@ -1571,88 +2315,106 @@ class IslandWindow(QWidget):
         text_left = 104.0
         text_right = width - 16.0
         available_width = max(40.0, text_right - text_left)
+        title_width = self._title_width
 
-        title_font = _make_font(15, QFont.Weight.DemiBold)
-        title_metrics = QFontMetricsF(title_font)
-        title_width = title_metrics.horizontalAdvance(self._media.display_title)
-        title_rectangle = QRectF(text_left, 16.0, available_width, 22.0)
+        alpha, offset = self._reveal_at(185.0)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
 
-        painter.save()
-        painter.setClipRect(title_rectangle)
-        painter.setFont(title_font)
-        painter.setPen(PRIMARY_TEXT_COLOR)
-        baseline_rectangle = QRectF(
-            text_left, title_rectangle.top(), available_width, title_rectangle.height()
-        )
-        if title_width > available_width:
-            text_offset = self._marquee_offset_pixels
+            if self._media.duration_seconds > 0.0:
+                painter.setFont(_make_font(8, QFont.Weight.Medium))
+                painter.setPen(TERTIARY_TEXT_COLOR)
+                painter.drawText(
+                    QRectF(text_left, 2.0, available_width, 12.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                    f"{_format_time(self._display_position_seconds())} / "
+                    f"{_format_time(self._media.duration_seconds)}",
+                )
+
+            title_font = _make_font(15, QFont.Weight.DemiBold)
+            title_rectangle = QRectF(text_left, 16.0, available_width, 22.0)
+            painter.save()
+            painter.setClipRect(title_rectangle)
+            painter.setFont(title_font)
+            painter.setPen(PRIMARY_TEXT_COLOR)
+            baseline_rectangle = QRectF(
+                text_left,
+                title_rectangle.top(),
+                available_width,
+                title_rectangle.height(),
+            )
+            if title_width > available_width:
+                text_offset = (
+                    0.0 if self._reduced_motion else self._marquee_offset_pixels
+                )
+                painter.drawText(
+                    baseline_rectangle.translated(-text_offset, 0.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    self._media.display_title,
+                )
+                if text_offset > 0.0:
+                    painter.drawText(
+                        baseline_rectangle.translated(
+                            title_width + 42.0 - text_offset, 0.0
+                        ),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        self._media.display_title,
+                    )
+            else:
+                painter.drawText(
+                    baseline_rectangle,
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    self._media.display_title,
+                )
+            painter.restore()
+
+            if title_width > available_width:
+                fade_width = 24.0
+                fade_gradient = QLinearGradient(
+                    QPointF(text_right - fade_width, 0.0), QPointF(text_right, 0.0)
+                )
+                fade_gradient.setColorAt(
+                    0.0, _color_with_alpha(QColor("#0F0F12"), 0)
+                )
+                fade_gradient.setColorAt(1.0, _color_with_alpha(QColor("#0F0F12"), 246))
+                painter.fillRect(
+                    QRectF(text_right - fade_width, 12.0, fade_width, 30.0),
+                    fade_gradient,
+                )
+
+            artist_font = _make_font(11, QFont.Weight.Normal)
+            elided_artist = _make_metrics(11, QFont.Weight.Normal).elidedText(
+                self._media.display_artist,
+                Qt.TextElideMode.ElideRight,
+                available_width,
+            )
+            painter.setFont(artist_font)
+            painter.setPen(SECONDARY_TEXT_COLOR)
             painter.drawText(
-                baseline_rectangle.translated(-text_offset, 0.0),
+                QRectF(text_left, 38.0, available_width, 16.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                self._media.display_title,
+                elided_artist,
             )
-            painter.drawText(
-                baseline_rectangle.translated(
-                    title_width + 42.0 - text_offset, 0.0
-                ),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                self._media.display_title,
-            )
-        else:
-            painter.drawText(
-                baseline_rectangle,
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                self._media.display_title,
-            )
-        painter.restore()
-
-        if title_width > available_width:
-            fade_width = 24.0
-            fade_gradient = QLinearGradient(
-                QPointF(text_right - fade_width, 0.0), QPointF(text_right, 0.0)
-            )
-            fade_gradient.setColorAt(0.0, _color_with_alpha(BACKGROUND_COLOR, 0))
-            fade_gradient.setColorAt(1.0, BACKGROUND_COLOR)
-            painter.fillRect(
-                QRectF(text_right - fade_width, 12.0, fade_width, 30.0),
-                fade_gradient,
-            )
-
-        artist_font = _make_font(11, QFont.Weight.Normal)
-        artist_metrics = QFontMetricsF(artist_font)
-        elided_artist = artist_metrics.elidedText(
-            self._media.display_artist,
-            Qt.TextElideMode.ElideRight,
-            available_width,
-        )
-        painter.setFont(artist_font)
-        painter.setPen(SECONDARY_TEXT_COLOR)
-        painter.drawText(
-            QRectF(text_left, 38.0, available_width, 16.0),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            elided_artist,
-        )
-
-        if self._media.duration_seconds > 0.0:
-            time_font = _make_font(8, QFont.Weight.Medium)
-            painter.setFont(time_font)
-            painter.setPen(TERTIARY_TEXT_COLOR)
-            painter.drawText(
-                QRectF(text_left, 2.0, available_width, 12.0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                f"{_format_time(self._display_position_seconds())} / "
-                f"{_format_time(self._media.duration_seconds)}",
-            )
+            painter.restore()
 
         # Оставляем справа место под кнопку Discord RPC.
         source_width = max(0.0, width - 54.0 - text_left)
-        if self._media.source_application and source_width > 90.0:
+        alpha, offset = self._reveal_at(292.0)
+        if (
+            self._media.source_application
+            and source_width > 90.0
+            and alpha > 0.002
+        ):
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
             source_font = _make_font(8, QFont.Weight.Medium)
             source_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.9)
             painter.setFont(source_font)
             painter.setPen(TERTIARY_TEXT_COLOR)
-            source_metrics = QFontMetricsF(source_font)
-            elided_source = source_metrics.elidedText(
+            elided_source = _make_metrics(8, QFont.Weight.Medium, 0.9).elidedText(
                 self._media.source_application.upper(),
                 Qt.TextElideMode.ElideRight,
                 source_width,
@@ -1662,6 +2424,7 @@ class IslandWindow(QWidget):
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                 elided_source,
             )
+            painter.restore()
 
     def _paint_media_controls(
         self, painter: QPainter, width: float, height: float
@@ -1672,13 +2435,18 @@ class IslandWindow(QWidget):
             ("next", QPointF(191.0, 78.0), 30.0),
         )
         for control_name, center, size in controls:
+            alpha, offset = self._reveal_at(center.x())
+            if alpha <= 0.002:
+                continue
             rectangle = QRectF(
                 center.x() - size / 2.0,
                 center.y() - size / 2.0,
                 size,
                 size,
             )
-            self._media_control_rectangles[control_name] = rectangle
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
             button_color = (
                 self._media_accent_current
                 if control_name == "play_pause"
@@ -1712,6 +2480,9 @@ class IslandWindow(QWidget):
                         rectangle.adjusted(10.0, 8.5, -8.0, -8.5),
                         button_color,
                     )
+            painter.restore()
+            if alpha > 0.55:
+                self._media_control_rectangles[control_name] = rectangle
 
     def _discord_status_color(self) -> QColor:
         if not self._discord_presence_enabled:
@@ -1729,10 +2500,14 @@ class IslandWindow(QWidget):
         """Компактная кнопка включения/выключения Discord RPC."""
         size = 28.0
         rectangle = QRectF(width - 16.0 - size, 79.0, size, size)
-        self._discord_toggle_rectangle = rectangle
+        alpha, offset = self._reveal_at(width - 30.0)
+        if alpha <= 0.002:
+            return
         hovered = self._hovered_control == "discord_presence"
 
         painter.save()
+        painter.setOpacity(painter.opacity() * alpha)
+        painter.translate(offset, 0.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._discord_presence_enabled:
             background_alpha = 58 if hovered else 34
@@ -1768,47 +2543,67 @@ class IslandWindow(QWidget):
             2.4,
         )
         painter.restore()
+        if alpha > 0.55:
+            self._discord_toggle_rectangle = rectangle
 
     def _paint_dashboard_panel(self, painter: QPainter, width: float, height: float) -> None:
         cpu_center = QPointF(56.0, 49.0)
         ram_center = QPointF(130.0, 49.0)
         ring_radius = 23.0
 
-        self._draw_progress_ring(
-            painter,
-            cpu_center,
-            ring_radius,
-            self._displayed_cpu,
-            ACCENT_COLOR,
-            "CPU",
-        )
-        self._draw_progress_ring(
-            painter,
-            ram_center,
-            ring_radius,
-            self._displayed_memory,
-            ACCENT_VIOLET_COLOR,
-            "RAM",
-        )
+        alpha, offset = self._reveal_at(cpu_center.x())
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            self._draw_progress_ring(
+                painter,
+                cpu_center,
+                ring_radius,
+                self._displayed_cpu,
+                ACCENT_COLOR,
+                "CPU",
+            )
+            self._draw_sparkline(
+                painter,
+                QRectF(cpu_center.x() - 29.0, 92.0, 58.0, 14.0),
+                self._cpu_history,
+                ACCENT_COLOR,
+            )
+            painter.restore()
 
-        sparkline_rectangle = QRectF(
-            cpu_center.x() - 29.0, 92.0, 58.0, 14.0
-        )
-        self._draw_sparkline(
-            painter, sparkline_rectangle, self._cpu_history, ACCENT_COLOR
-        )
-        self._draw_sparkline(
-            painter,
-            QRectF(ram_center.x() - 29.0, 92.0, 58.0, 14.0),
-            self._memory_history,
-            ACCENT_VIOLET_COLOR,
-        )
+        alpha, offset = self._reveal_at(ram_center.x())
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            self._draw_progress_ring(
+                painter,
+                ram_center,
+                ring_radius,
+                self._displayed_memory,
+                ACCENT_VIOLET_COLOR,
+                "RAM",
+            )
+            self._draw_sparkline(
+                painter,
+                QRectF(ram_center.x() - 29.0, 92.0, 58.0, 14.0),
+                self._memory_history,
+                ACCENT_VIOLET_COLOR,
+            )
+            painter.restore()
 
         divider_x = 191.0
-        painter.setPen(QPen(BORDER_COLOR, 1.0))
-        painter.drawLine(
-            QPointF(divider_x, 17.0), QPointF(divider_x, height - 17.0)
-        )
+        alpha, offset = self._reveal_at(divider_x)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            painter.setPen(QPen(BORDER_COLOR, 1.0))
+            painter.drawLine(
+                QPointF(divider_x, 17.0), QPointF(divider_x, height - 17.0)
+            )
+            painter.restore()
 
         drop_rectangle = QRectF(
             divider_x + 16.0,
@@ -1816,8 +2611,18 @@ class IslandWindow(QWidget):
             max(40.0, width - divider_x - 32.0),
             height - 32.0,
         )
-        self._drop_zone_rectangle = drop_rectangle
-        self._paint_drop_zone(painter, drop_rectangle)
+        alpha, offset = self._reveal_at(drop_rectangle.center().x())
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            self._paint_drop_zone(painter, drop_rectangle)
+            painter.restore()
+            if alpha > 0.55:
+                self._drop_zone_rectangle = drop_rectangle
+            else:
+                self._file_chip_rectangle = QRectF()
+                self._clear_file_rectangle = QRectF()
 
     def _draw_progress_ring(
         self,
@@ -2010,7 +2815,7 @@ class IslandWindow(QWidget):
         text_left = icon_rectangle.right() + 9.0
         text_width = max(20.0, chip_rectangle.right() - text_left - 26.0)
         painter.setFont(_make_font(10, QFont.Weight.DemiBold))
-        metrics = QFontMetricsF(_make_font(10, QFont.Weight.DemiBold))
+        metrics = _make_metrics(10, QFont.Weight.DemiBold)
         elided_name = metrics.elidedText(
             file_name, Qt.TextElideMode.ElideMiddle, int(text_width)
         )
@@ -2080,14 +2885,25 @@ class IslandWindow(QWidget):
     def _paint_volume_toast(self, painter: QPainter, width: float, height: float) -> None:
         center_y = height / 2.0
         speaker_rectangle = QRectF(14.0, center_y - 10.0, 21.0, 20.0)
-        self._volume_icon_rectangle = speaker_rectangle.adjusted(-5.0, -5.0, 5.0, 5.0)
-        if self._hovered_control == "volume_mute":
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(SURFACE_HOVER_COLOR)
-            painter.drawEllipse(speaker_rectangle.center(), 14.0, 14.0)
-        self._draw_speaker_icon(
-            painter, speaker_rectangle, self._media_accent_current, self._volume_muted
-        )
+        icon_rectangle = speaker_rectangle.adjusted(-5.0, -5.0, 5.0, 5.0)
+        alpha, offset = self._reveal_at(25.0)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            if self._hovered_control == "volume_mute":
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(SURFACE_HOVER_COLOR)
+                painter.drawEllipse(speaker_rectangle.center(), 14.0, 14.0)
+            self._draw_speaker_icon(
+                painter,
+                speaker_rectangle,
+                self._media_accent_current,
+                self._volume_muted,
+            )
+            painter.restore()
+            if alpha > 0.55:
+                self._volume_icon_rectangle = icon_rectangle
 
         percent_rectangle = QRectF(width - 57.0, 0.0, 42.0, height)
         bar_left = 44.0
@@ -2095,15 +2911,19 @@ class IslandWindow(QWidget):
         bar_width = max(20.0, bar_right - bar_left)
         bar_rectangle = QRectF(bar_left, center_y - 2.0, bar_width, 4.0)
         self._volume_bar_bounds = (bar_left, bar_right)
-        self._volume_bar_rectangle = QRectF(
-            bar_left - 6.0, center_y - 10.0, bar_width + 12.0, 20.0
-        )
+        displayed_level = max(0.0, min(100.0, self._displayed_volume))
+        wave = self._paint_wave
 
+        painter.save()
+        if wave is not None:
+            clip_half = wave.radius + 12.0
+            painter.setClipRect(
+                QRectF(width / 2.0 - clip_half, 0.0, clip_half * 2.0, height)
+            )
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#2A2A31"))
         painter.drawRoundedRect(bar_rectangle, 2.0, 2.0)
 
-        displayed_level = max(0.0, min(100.0, self._displayed_volume))
         fill_width = bar_width * displayed_level / 100.0
         if fill_width > 1.0:
             fill_rectangle = QRectF(bar_left, center_y - 2.0, fill_width, 4.0)
@@ -2128,14 +2948,28 @@ class IslandWindow(QWidget):
             painter.setBrush(QColor("#FFFFFF"))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(QPointF(handle_x, center_y), 3.4, 3.4)
+        painter.restore()
 
-        painter.setFont(_make_font(11, QFont.Weight.DemiBold))
-        painter.setPen(SECONDARY_TEXT_COLOR if self._volume_muted else PRIMARY_TEXT_COLOR)
-        painter.drawText(
-            percent_rectangle,
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-            f"{int(round(displayed_level))}%",
-        )
+        if (wave is None or wave.t > 0.55) and bar_width > 20.0:
+            self._volume_bar_rectangle = QRectF(
+                bar_left - 6.0, center_y - 10.0, bar_width + 12.0, 20.0
+            )
+
+        alpha, offset = self._reveal_at(width - 36.0)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            painter.setFont(_make_font(11, QFont.Weight.DemiBold))
+            painter.setPen(
+                SECONDARY_TEXT_COLOR if self._volume_muted else PRIMARY_TEXT_COLOR
+            )
+            painter.drawText(
+                percent_rectangle,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                f"{int(round(displayed_level))}%",
+            )
+            painter.restore()
 
     def _paint_usb_toast(self, painter: QPainter, width: float, height: float) -> None:
         event = self._usb_event
@@ -2144,25 +2978,19 @@ class IslandWindow(QWidget):
         center_y = height / 2.0
 
         drive_rectangle = QRectF(14.0, center_y - 11.0, 22.0, 22.0)
-        self._draw_drive_glyph(
-            painter,
-            drive_rectangle,
-            ACCENT_GREEN_COLOR if connected else SECONDARY_TEXT_COLOR,
-        )
+        alpha, offset = self._reveal_at(25.0)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            self._draw_drive_glyph(
+                painter,
+                drive_rectangle,
+                ACCENT_GREEN_COLOR if connected else SECONDARY_TEXT_COLOR,
+            )
+            painter.restore()
 
         button_rectangle = QRectF(width - 40.0, center_y - 14.0, 28.0, 28.0)
-        if connected:
-            self._usb_open_rectangle = button_rectangle
-            if self._hovered_control == "usb_open":
-                painter.setBrush(SURFACE_HOVER_COLOR)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(button_rectangle)
-            self._draw_folder_icon(
-                painter,
-                button_rectangle.adjusted(7.0, 7.0, -7.0, -7.0),
-                ACCENT_COLOR,
-            )
-
         text_left = 45.0
         text_right = button_rectangle.left() - 7.0 if connected else width - 14.0
         text_width = max(30.0, text_right - text_left)
@@ -2176,25 +3004,48 @@ class IslandWindow(QWidget):
         else:
             detail = f"{drive_letter}:  •  безопасно"
 
-        painter.setFont(_make_font(10, QFont.Weight.DemiBold))
-        painter.setPen(PRIMARY_TEXT_COLOR)
-        painter.drawText(
-            QRectF(text_left, 7.0, text_width, 16.0),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            title,
-        )
+        alpha, offset = self._reveal_at(140.0)
+        if alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            painter.setFont(_make_font(10, QFont.Weight.DemiBold))
+            painter.setPen(PRIMARY_TEXT_COLOR)
+            painter.drawText(
+                QRectF(text_left, 7.0, text_width, 16.0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                title,
+            )
 
-        painter.setFont(_make_font(8, QFont.Weight.Normal))
-        painter.setPen(SECONDARY_TEXT_COLOR)
-        metrics = QFontMetricsF(_make_font(8))
-        elided_detail = metrics.elidedText(
-            detail, Qt.TextElideMode.ElideRight, int(text_width)
-        )
-        painter.drawText(
-            QRectF(text_left, 23.0, text_width, 14.0),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            elided_detail,
-        )
+            painter.setFont(_make_font(8, QFont.Weight.Normal))
+            painter.setPen(SECONDARY_TEXT_COLOR)
+            elided_detail = _make_metrics(8, QFont.Weight.Normal).elidedText(
+                detail, Qt.TextElideMode.ElideRight, int(text_width)
+            )
+            painter.drawText(
+                QRectF(text_left, 23.0, text_width, 14.0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elided_detail,
+            )
+            painter.restore()
+
+        alpha, offset = self._reveal_at(width - 26.0)
+        if connected and alpha > 0.002:
+            painter.save()
+            painter.setOpacity(painter.opacity() * alpha)
+            painter.translate(offset, 0.0)
+            if self._hovered_control == "usb_open":
+                painter.setBrush(SURFACE_HOVER_COLOR)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(button_rectangle)
+            self._draw_folder_icon(
+                painter,
+                button_rectangle.adjusted(7.0, 7.0, -7.0, -7.0),
+                ACCENT_COLOR,
+            )
+            painter.restore()
+            if alpha > 0.55:
+                self._usb_open_rectangle = button_rectangle
 
     # ----- векторные иконки ------------------------------------------------
     @staticmethod

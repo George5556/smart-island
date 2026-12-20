@@ -47,7 +47,7 @@ from system_monitors import FullscreenState, MonitorHub, UsbDriveEvent
 
 LOGGER = logging.getLogger(__name__)
 NULL_STREAM_HANDLES = []
-APPLICATION_USER_MODEL_ID = "SmartIsland.Desktop.1.0"
+APPLICATION_USER_MODEL_ID = "SmartIsland.Desktop.2.0"
 APPLICATION_DISPLAY_NAME = "DOROGOY ISLAND"
 REGISTRY_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REGISTRY_VALUE_NAME = "SmartIsland"
@@ -354,6 +354,7 @@ class SystemTrayController(QObject):
     restart_requested = pyqtSignal()
     quit_requested = pyqtSignal()
     discord_presence_toggled = pyqtSignal(bool)
+    reduced_motion_toggled = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -365,6 +366,7 @@ class SystemTrayController(QObject):
         self._application = application
         self._autostart_manager = autostart_manager
         self._paused = False
+        self._reduced_motion = False
         self._icon = create_island_icon()
 
         self._tray_icon = QSystemTrayIcon(self._icon, application)
@@ -374,6 +376,8 @@ class SystemTrayController(QObject):
         self._toggle_action = QAction("Пауза / Скрыть остров", self._menu)
         self._autostart_action = QAction("Автозагрузка с Windows", self._menu)
         self._autostart_action.setCheckable(True)
+        self._reduced_motion_action = QAction("Уменьшить движение", self._menu)
+        self._reduced_motion_action.setCheckable(True)
         self._hotkey_action = QAction(
             f"Горячая клавиша: {HOTKEY_DESCRIPTION}", self._menu
         )
@@ -389,6 +393,7 @@ class SystemTrayController(QObject):
 
         self._menu.addAction(self._toggle_action)
         self._menu.addAction(self._autostart_action)
+        self._menu.addAction(self._reduced_motion_action)
         self._menu.addAction(self._hotkey_action)
         self._menu.addAction(self._discord_action)
         self._menu.addAction(self._discord_status_action)
@@ -400,6 +405,7 @@ class SystemTrayController(QObject):
         self._restart_action.triggered.connect(self.restart_requested)
         self._quit_action.triggered.connect(self.quit_requested)
         self._autostart_action.triggered.connect(self._on_autostart_toggled)
+        self._reduced_motion_action.toggled.connect(self.reduced_motion_toggled)
         self._discord_action.toggled.connect(self.discord_presence_toggled)
         self._menu.aboutToShow.connect(self._refresh_menu_state)
         self._tray_icon.activated.connect(self._on_tray_activated)
@@ -431,6 +437,12 @@ class SystemTrayController(QObject):
             else "Горячая клавиша недоступна"
         )
 
+    def set_reduced_motion(self, is_enabled: bool) -> None:
+        self._reduced_motion = bool(is_enabled)
+        self._reduced_motion_action.blockSignals(True)
+        self._reduced_motion_action.setChecked(self._reduced_motion)
+        self._reduced_motion_action.blockSignals(False)
+
     def set_discord_enabled(self, is_enabled: bool) -> None:
         self._discord_action.blockSignals(True)
         self._discord_action.setChecked(is_enabled)
@@ -457,6 +469,9 @@ class SystemTrayController(QObject):
         self._autostart_action.blockSignals(True)
         self._autostart_action.setChecked(self._autostart_manager.is_enabled())
         self._autostart_action.blockSignals(False)
+        self._reduced_motion_action.blockSignals(True)
+        self._reduced_motion_action.setChecked(self._reduced_motion)
+        self._reduced_motion_action.blockSignals(False)
         self._toggle_action.setText(
             "Показать остров" if self._paused else "Пауза / Скрыть остров"
         )
@@ -496,6 +511,7 @@ class SmartIslandController(QObject):
         self._discord_presence = DiscordPresenceController(self)
         self._connect_signals()
         self._sync_discord_state()
+        self._tray_controller.set_reduced_motion(self._island_window.reduced_motion)
 
     @property
     def island_window(self) -> IslandWindow:
@@ -548,6 +564,7 @@ class SmartIslandController(QObject):
         tray.discord_presence_toggled.connect(
             self.set_discord_presence_enabled
         )
+        tray.reduced_motion_toggled.connect(self._handle_reduced_motion_toggled)
         self._discord_presence.status_changed.connect(
             self._handle_discord_status
         )
@@ -574,6 +591,12 @@ class SmartIslandController(QObject):
         self._tray_controller.set_discord_status(status)
         self._island_window.set_discord_presence_state(
             self._discord_presence.enabled, status
+        )
+
+    def _handle_reduced_motion_toggled(self, enabled: bool) -> None:
+        self._island_window.set_reduced_motion(bool(enabled), persist=True)
+        self._tray_controller.set_reduced_motion(
+            self._island_window.reduced_motion
         )
 
     def _register_global_hotkey(self) -> None:
