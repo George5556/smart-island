@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/hero-island.jpg" alt="DOROGOY ISLAND — умный док-остров для Windows" width="100%">
+<img src="docs/DOROGOY-ISLAND.webp" alt="DOROGOY ISLAND — умный док-остров для Windows" width="100%">
 
 # DOROGOY ISLAND
 
